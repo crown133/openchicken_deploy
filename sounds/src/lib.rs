@@ -4,7 +4,8 @@
 //! harmonic tilt, nasality, vibrato, quackiness, tempo. Two seeds sound like two different
 //! creatures; the same seed always sounds the same. Each sound **tag** has several
 //! **variants** (small re-rolls within the same voice) so the openchicken doesn't sound like a
-//! stuck recording.
+//! stuck recording. OpenChicken's `chirp` and `greet` instead use the bundled user-provided rooster
+//! recording, shared across seeds and variants (see `sounds/assets/README.md`).
 //!
 //! Tags: `alarm`, `greet`, `inquire`, `peck`, `chirp`, `coo`, `wheee`. `wheee` is segmented
 //! (start / loop / end) so `robotd` can stream it for as long as the ride lasts.
@@ -23,6 +24,7 @@
 //! in the runtime shipped; it can follow if it ever graduates.
 
 pub mod chorale;
+pub mod crow;
 pub mod personality;
 pub mod rng;
 pub mod stream;
@@ -40,12 +42,16 @@ pub use synth::SR;
 /// Bump when the synth changes enough that existing banks should re-render on the next
 /// install — the `.seed` marker includes it, so old banks stop matching and regenerate.
 /// v4 was the last Python bank; v5 is the Rust port (new RNG, 48 kHz native).
-pub const BANK_VERSION: u32 = 5;
+/// v7 replaces the rooster recording with the user-provided three-second WAV.
+pub const BANK_VERSION: u32 = 7;
+
+const ROOSTER_WAV: &[u8] = include_bytes!("../assets/rooster-crow.wav");
 
 /// A recipe: personality + variant in, f32 mono at [`SR`] out.
 pub type Recipe = fn(&Personality, u32) -> Vec<f32>;
 
-/// Every tag and its recipe. Order is the render order, nothing more.
+/// Every tag and its synth recipe. `render` substitutes recordings where applicable.
+/// Order is the render order, nothing more.
 pub const TAGS: [(&str, Recipe); 7] = [
     ("alarm", voices::alarm),
     ("greet", voices::greet),
@@ -58,7 +64,7 @@ pub const TAGS: [(&str, Recipe); 7] = [
 
 /// How many variants each tag gets. The robot picks a random variant at play time, so more
 /// variants directly means a more organic-feeling openchicken. `chirp` (mouth trigger) and `greet`
-/// (wake-up) are the most-heard tags, so they get the most.
+/// (wake-up) retain their existing layout, but now repeat the same rooster recording.
 pub fn variant_count(tag: &str) -> u32 {
     match tag {
         "greet" | "chirp" => 12,
@@ -67,8 +73,17 @@ pub fn variant_count(tag: &str) -> u32 {
     }
 }
 
-/// Synthesize one sound. Returns f32 mono at [`SR`].
+/// Render one sound from a recording or synth recipe. Returns f32 mono at [`SR`].
 pub fn render(tag: &str, p: &Personality, variant: u32) -> Result<Vec<f32>> {
+    if matches!(tag, "chirp" | "greet") {
+        let mut reader = hound::WavReader::new(std::io::Cursor::new(ROOSTER_WAV))
+            .context("open bundled rooster recording")?;
+        return reader
+            .samples::<i16>()
+            .map(|sample| sample.map(|value| f32::from(value) / 32768.0))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .context("decode bundled rooster recording");
+    }
     let recipe = TAGS
         .iter()
         .find(|(name, _)| *name == tag)
@@ -165,6 +180,32 @@ mod tests {
     fn the_seed_derivation_matches_the_installer() {
         // printf 'test-serial' | sha256sum → c96f1146...
         assert_eq!(seed_from_id("test-serial"), 0xC96F_1146);
+    }
+
+    #[test]
+    fn rooster_recording_is_native_pcm_and_replaces_chirp_and_greet() {
+        let reader = hound::WavReader::new(std::io::Cursor::new(ROOSTER_WAV)).unwrap();
+        assert_eq!(reader.spec().channels, 1);
+        assert_eq!(reader.spec().sample_rate, SR);
+        assert_eq!(reader.spec().bits_per_sample, 16);
+        assert_eq!(reader.spec().sample_format, hound::SampleFormat::Int);
+        let expected: Vec<_> = reader
+            .into_samples::<i16>()
+            .map(|s| f32::from(s.unwrap()) / 32768.0)
+            .collect();
+        assert_eq!(expected.len(), 3 * SR as usize);
+        assert!(expected.iter().any(|s| s.abs() > 0.1));
+        assert!(expected.iter().all(|s| s.abs() < 1.0));
+        for seed in [100, 999] {
+            let p = Personality::from_seed(seed);
+            for tag in ["chirp", "greet"] {
+                for variant in 0..variant_count(tag) {
+                    assert_eq!(render(tag, &p, variant).unwrap(), expected);
+                }
+            }
+            assert_eq!(render("alarm", &p, 0).unwrap(), voices::alarm(&p, 0));
+            assert!(render("unknown", &p, 0).is_err());
+        }
     }
 
     #[test]

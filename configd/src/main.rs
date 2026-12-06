@@ -557,7 +557,14 @@ async fn dispatch(
         proto::Call::PadPair(params) => {
             let timeout = pad::pair_timeout(params.timeout_seconds);
             tracing::info!(mac = ?params.mac, ?timeout, "pairing a gamepad");
-            reply(id, service.pads.pair(params.mac.as_deref(), timeout).await)
+            if params.betop_classic {
+                match params.mac.as_deref() {
+                    Some(mac) => reply(id, service.pads.pair_betop(mac, timeout).await),
+                    None => proto::Response::err(Some(id), proto::Error::new(proto::code::INVALID_PARAMS, "BETOP pairing requires a MAC")),
+                }
+            } else {
+                reply(id, service.pads.pair(params.mac.as_deref(), timeout).await)
+            }
         }
         proto::Call::PadForget(params) => reply(id, service.pads.forget(&params.mac).await),
 

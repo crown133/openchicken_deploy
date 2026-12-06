@@ -3,9 +3,9 @@
 //! Walking and standing are chosen by the magnitude of the velocity command, exactly as
 //! `openchicken_runtime` does; the skill networks — sit↔stand, ground pick, the two kicks —
 //! are selected explicitly by the scheduler in `robotd`, which owns the priority rules.
-//! Every network shares the one 61-D observation layout, so a skill is a session choice
-//! plus a command-block encoding. LSTM exports additionally pass hidden/cell state,
-//! owned by each network; sensor observations and joint actions are unchanged.
+//! Native networks share the 61-D observation layout; LSTM exports additionally pass
+//! hidden/cell state. Embedded tracking takes ten frames of the first 48 values and an
+//! integer frame counter. Each network owns its memory; joint actions are unchanged.
 //!
 //! **Everything is validated at load, not at inference.** A bundle with the wrong
 //! observation width, the wrong action count, or a missing ONNX Runtime must fail while the
@@ -361,9 +361,8 @@ impl Policy {
             network.reset();
         }
         let result = network.run(observation);
-        // Never carry a failed inference's state into another control tick.
+        // A failed inference starts a fresh episode on the next call's reset path.
         if result.is_err() {
-            network.reset();
             self.active = None;
         } else {
             self.active = Some(net);
@@ -408,6 +407,7 @@ impl Policy {
                     .1
                     .copy_from_slice(src.c.try_extract_tensor::<f32>().unwrap().1);
             }
+            target.tracking = source.tracking.clone();
             self.active = Some(net);
         }
     }
@@ -454,11 +454,12 @@ pub fn validate(path: &Path) -> Result<(), PolicyError> {
     catching_ort_panics(|| open(path).map(drop))
 }
 
-/// The mjlab/rsl_rl LSTM export passes state explicitly. Buffers belong to one
-/// session, are allocated at load, and are never shared between policy slots.
+/// LSTM state and tracking history belong to one session, are allocated at load,
+/// and are never shared between policy slots.
 struct Network {
     session: Session,
     state: Option<LstmState>,
+    tracking: Option<TrackingState>,
     action_name: String,
     path: PathBuf,
     digest: [u8; 32],
@@ -469,8 +470,51 @@ struct LstmState {
     c: Tensor<f32>,
 }
 
+const TRACKING_WIDTH: usize = 48;
+const TRACKING_HISTORY: usize = 10;
+
+#[derive(Clone)]
+struct TrackingState {
+    history: [[f32; TRACKING_WIDTH]; TRACKING_HISTORY],
+    time_step: i64,
+}
+
+impl Default for TrackingState {
+    fn default() -> Self {
+        Self {
+            history: [[0.0; TRACKING_WIDTH]; TRACKING_HISTORY],
+            time_step: 0,
+        }
+    }
+}
+
+impl TrackingState {
+    fn append(&mut self, observation: &Observation) -> Result<(), &'static str> {
+        let mut frame = [0.0; TRACKING_WIDTH];
+        frame.copy_from_slice(&observation.as_slice()[..TRACKING_WIDTH]);
+        if self.time_step == 0 {
+            // A fresh tracking episode must not inherit the previous native policy's action.
+            frame[TRACKING_WIDTH - ACTION_LEN..].fill(0.0);
+        }
+        // Older rows passed this check when appended; only the new frame needs checking.
+        if !frame.iter().all(|v| v.is_finite()) {
+            return Err("non-finite observation");
+        }
+        if self.time_step == 0 {
+            self.history.fill(frame);
+        } else {
+            self.history.copy_within(1.., 0);
+            self.history[TRACKING_HISTORY - 1] = frame;
+        }
+        Ok(())
+    }
+}
+
 impl Network {
     fn reset(&mut self) {
+        if let Some(tracking) = &mut self.tracking {
+            *tracking = TrackingState::default();
+        }
         if let Some(state) = &mut self.state {
             state.h.try_extract_tensor_mut::<f32>().unwrap().1.fill(0.0);
             state.c.try_extract_tensor_mut::<f32>().unwrap().1.fill(0.0);
@@ -479,16 +523,30 @@ impl Network {
 
     fn run(&mut self, observation: &Observation) -> Result<[f32; ACTION_LEN], PolicyError> {
         let fail = |e: String| PolicyError::Inference(format!("{}: {e}", self.path.display()));
-        if !observation.as_slice().iter().all(|v| v.is_finite()) {
-            return Err(fail("non-finite observation".into()));
-        }
-        let input = Value::from_array(([1usize, OBS_LEN], observation.as_slice().to_vec()))
-            .map_err(|e| fail(format!("building input: {e}")))?;
-        let outputs = match &self.state {
-            Some(state) => self.session.run(ort::inputs![
-                "obs" => &input, "h_in" => &state.h, "c_in" => &state.c
-            ]),
-            None => self.session.run(ort::inputs!["obs" => &input]),
+        let outputs = if let Some(tracking) = &mut self.tracking {
+            tracking.append(observation).map_err(|e| fail(e.into()))?;
+            let values = tracking.history.as_flattened();
+            let history = Value::from_array((
+                [1usize, TRACKING_HISTORY, TRACKING_WIDTH],
+                values.to_vec(),
+            ))
+            .map_err(|e| fail(format!("building history: {e}")))?;
+            let time_step = Value::from_array(([1usize, 1], vec![tracking.time_step]))
+                .map_err(|e| fail(format!("building time_step: {e}")))?;
+            self.session
+                .run(ort::inputs!["history" => &history, "time_step" => &time_step])
+        } else {
+            if !observation.as_slice().iter().all(|v| v.is_finite()) {
+                return Err(fail("non-finite observation".into()));
+            }
+            let input = Value::from_array(([1usize, OBS_LEN], observation.as_slice().to_vec()))
+                .map_err(|e| fail(format!("building input: {e}")))?;
+            match &self.state {
+                Some(state) => self.session.run(ort::inputs![
+                    "obs" => &input, "h_in" => &state.h, "c_in" => &state.c
+                ]),
+                None => self.session.run(ort::inputs!["obs" => &input]),
+            }
         }
         .map_err(|e| fail(e.to_string()))?;
         let (_, actions) = outputs[self.action_name.as_str()]
@@ -522,6 +580,9 @@ impl Network {
             }
             h_in.copy_from_slice(h);
             c_in.copy_from_slice(c);
+        }
+        if let Some(tracking) = &mut self.tracking {
+            tracking.time_step += 1;
         }
         Ok(result)
     }
@@ -602,6 +663,52 @@ fn open(path: &Path) -> Result<Network, PolicyError> {
 
     let inputs = session.inputs();
     let outputs = session.outputs();
+    if inputs.iter().any(|input| input.name() == "history") {
+        if (inputs.len(), outputs.len()) != (2, 1) {
+            return Err(shape_error(
+                path,
+                "input/output contract",
+                "history/time_step -> action",
+                format!("{} inputs, {} outputs", inputs.len(), outputs.len()),
+            ));
+        }
+        let shape = tensor_shape(path, outlet(path, inputs, "history")?)?;
+        if shape.len() != 3
+            || (shape[0] != 1 && shape[0] != -1)
+            || shape[1..] != [TRACKING_HISTORY as i64, TRACKING_WIDTH as i64]
+        {
+            return Err(shape_error(
+                path,
+                "tracking history shape",
+                "[1 or dynamic, 10, 48]",
+                format!("{shape:?}"),
+            ));
+        }
+        match outlet(path, inputs, "time_step")?.dtype() {
+            ValueType::Tensor {
+                ty: TensorElementType::Int64,
+                shape,
+                ..
+            } if shape.len() == 2 && (shape[0] == 1 || shape[0] == -1) && shape[1] == 1 => {}
+            other => {
+                return Err(shape_error(
+                    path,
+                    "tracking time_step",
+                    "int64[1 or dynamic, 1]",
+                    format!("{other:?}"),
+                ));
+            }
+        }
+        check_matrix(path, outlet(path, outputs, "action")?, ACTION_LEN)?;
+        return Ok(Network {
+            session,
+            state: None,
+            tracking: Some(TrackingState::default()),
+            action_name: "action".into(),
+            path: path.to_owned(),
+            digest,
+        });
+    }
     check_matrix(path, outlet(path, inputs, "obs")?, OBS_LEN)?;
     let recurrent = match (inputs.len(), outputs.len()) {
         (1, 1) => false,
@@ -685,6 +792,7 @@ fn open(path: &Path) -> Result<Network, PolicyError> {
     Ok(Network {
         session,
         state,
+        tracking: None,
         action_name,
         path: path.to_owned(),
         digest,

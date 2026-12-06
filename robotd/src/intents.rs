@@ -141,9 +141,7 @@ pub struct Intents {
     head: ArcSwap<Stamped<[f64; 4]>>,
     /// Standing body pose. Unstamped: `active: false` is its own "nobody is posing".
     pose: ArcSwap<PoseIntent>,
-    /// Mouth opening, 0..1, as `f64::to_bits`. Continuous like the twist, unstamped like
-    /// the pose — a mouth left open by a dead client is exactly what the prototype does.
-    mouth: std::sync::atomic::AtomicU64,
+    pub mouth: Arc<crate::mouth::Control>,
     /// Whether the policy should drive. Discrete, so a plain flag rather than a slot.
     enabled: AtomicBool,
     /// A pending `robot.init` / `robot.relax`, as [`PowerRequest`].
@@ -200,6 +198,7 @@ pub struct Intents {
     /// The wheee hold, as a stamped level: `padd` re-notifies while the trigger is down,
     /// and the loop reads value + age so a dead client's ride decays instead of looping.
     wheee: ArcSwap<Stamped<bool>>,
+    crow: ArcSwap<Stamped<bool>>,
     /// `robot.rebootMotors`, pending: the ids to reboot (empty = all). A mutex rather than an
     /// atomic because it carries a list; the loop takes it with `try_lock`, so it can never wait.
     reboot_motors: Mutex<Option<Vec<u8>>>,
@@ -278,7 +277,7 @@ impl Intents {
                 at_us: 0,
             }),
             pose: ArcSwap::from_pointee(PoseIntent::default()),
-            mouth: std::sync::atomic::AtomicU64::new(0.0f64.to_bits()),
+            mouth: Arc::new(crate::mouth::Control::new()),
             enabled: AtomicBool::new(false),
             power: AtomicU8::new(POWER_NONE),
             theremin: AtomicU8::new(THEREMIN_NONE),
@@ -291,6 +290,7 @@ impl Intents {
             mode_switch: AtomicU8::new(MODE_NONE),
             policy_change: ArcSwapOption::empty(),
             sounds: std::sync::atomic::AtomicU32::new(0),
+            crow: ArcSwap::from_pointee(Stamped { value: false, at_us: 0 }),
             reboot_motors: Mutex::new(None),
             wheee: ArcSwap::from_pointee(Stamped {
                 value: false,
@@ -319,6 +319,7 @@ impl Intents {
 
     /// Zero the velocity now. Distinct from the deadman only in that it is deliberate.
     pub fn stop(&self) {
+        self.mouth.stop();
         self.set_twist([0.0; 3]);
     }
 
@@ -327,8 +328,7 @@ impl Intents {
     }
 
     pub fn set_mouth(&self, open: f64) {
-        self.mouth
-            .store(open.to_bits(), std::sync::atomic::Ordering::Relaxed);
+        self.mouth.set(open);
     }
 
     /// Queue the ground pick, which is not one of the configurable one-shots.
@@ -370,6 +370,10 @@ impl Intents {
     /// ride).
     pub fn request_sound(&self, params: openchicken_ipc_proto::SoundParams) {
         use openchicken_ipc_proto::SoundTag;
+        if params.tag == SoundTag::Chirp && let Some(hold) = params.hold {
+            self.crow.store(Arc::new(Stamped { value: hold, at_us: self.now_us() }));
+            return;
+        }
         if params.tag == SoundTag::Wheee {
             self.wheee.store(Arc::new(Stamped {
                 value: params.hold.unwrap_or(true),
@@ -413,6 +417,11 @@ impl Intents {
         }
     }
 
+    pub fn crow_held(&self) -> bool {
+        let stamp = self.crow.load();
+        stamp.value && Duration::from_micros(self.now_us().saturating_sub(stamp.at_us)) < WHEEE_HOLD_FRESH
+    }
+
     /// Ask for a drive-mode switch, by the code the caller and the loop agree on.
     ///
     /// The code rather than [`Mode`] itself, so this module does not have to know what modes
@@ -449,6 +458,7 @@ impl Intents {
 
     /// Ask for the sit-then-power-off sequence.
     pub fn request_shutdown(&self) {
+        self.mouth.shutdown();
         self.shutdown.store(true, Ordering::Relaxed);
     }
 
@@ -459,6 +469,7 @@ impl Intents {
 
     /// Ask for a rest — see `robot.rest`.
     pub fn request_rest(&self) {
+        self.mouth.stop();
         self.rest.store(true, Ordering::Relaxed);
     }
 
@@ -505,6 +516,7 @@ impl Intents {
 
     /// keep driving, and leaving that flag set would have the next tick bring it straight back up.
     pub fn request_relax(&self) {
+        self.mouth.stop();
         self.enabled.store(false, Ordering::Relaxed);
         self.power.store(POWER_RELAX, Ordering::Relaxed);
     }
@@ -600,7 +612,7 @@ impl Intents {
             head_age: Duration::from_micros(now.saturating_sub(head.at_us)),
             enabled: self.enabled.load(Ordering::Relaxed),
             pose,
-            mouth: f64::from_bits(self.mouth.load(std::sync::atomic::Ordering::Relaxed)),
+            mouth: self.mouth.requested(),
         }
     }
 }
@@ -608,6 +620,23 @@ impl Intents {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn held_chirp_uses_the_existing_timeout_and_leaves_boot_audio_one_shot() {
+        use openchicken_ipc_proto::{SoundParams, SoundTag};
+        let intents = Intents::new();
+        intents.request_sound(SoundParams { tag: SoundTag::Greet, hold: None });
+        intents.request_sound(SoundParams { tag: SoundTag::Chirp, hold: None });
+        assert_eq!(intents.take_sounds(), vec![SoundTag::Greet, SoundTag::Chirp]);
+        intents.request_sound(SoundParams { tag: SoundTag::Chirp, hold: Some(true) });
+        assert!(intents.crow_held());
+        assert!(intents.take_sounds().is_empty());
+        intents.request_sound(SoundParams { tag: SoundTag::Chirp, hold: Some(false) });
+        assert!(!intents.crow_held());
+        intents.request_sound(SoundParams { tag: SoundTag::Chirp, hold: Some(true) });
+        std::thread::sleep(WHEEE_HOLD_FRESH + Duration::from_millis(10));
+        assert!(!intents.crow_held());
+    }
 
     /// The hold's three states, which the ride's two different exits depend on. A `false`
     /// from a live client and a `true` that went stale must not read the same: one cuts the

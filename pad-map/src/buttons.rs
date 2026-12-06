@@ -26,12 +26,13 @@ impl Buttons {
     pub const KNOWN: u16 = 0x1FFF;
 
     /// LB is required for each of these skill buttons. LB+B is reserved for relax.
-    pub const BINDABLE: [(Self, &'static str); 5] = [
+    pub const BINDABLE: [(Self, &'static str); 6] = [
         (Self::A, "lb_a"),
         (Self::DOWN, "lb_down"),
         (Self::LEFT, "lb_left"),
         (Self::RIGHT, "lb_right"),
         (Self::UP, "lb_up"),
+        (Self::Y, "lb_y"),
     ];
 
     pub fn contains(self, other: Self) -> bool {

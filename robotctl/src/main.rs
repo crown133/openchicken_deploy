@@ -723,7 +723,7 @@ fn run_theremin(socket: &Path, off: bool) -> Result<(), Failure> {
     stream.hello()?;
     stream.send(&proto::Request::call(
         proto::Id::Number(1),
-        &proto::Call::RobotSubscribe(proto::SubscribeParams { hz: Some(15) }),
+        &proto::Call::RobotSubscribe(proto::SubscribeParams { hz: Some(15), ..Default::default() }),
     ))?;
 
     let mut line = String::new();
@@ -825,7 +825,7 @@ fn run_chorale(socket: &Path, off: bool, piece: Option<u8>) -> Result<(), Failur
     stream.hello()?;
     stream.send(&proto::Request::call(
         proto::Id::Number(1),
-        &proto::Call::RobotSubscribe(proto::SubscribeParams { hz: Some(10) }),
+        &proto::Call::RobotSubscribe(proto::SubscribeParams { hz: Some(10), ..Default::default() }),
     ))?;
 
     let mut part = None;
@@ -910,7 +910,7 @@ enum PadCommand {
 
     /// What each of the pad's one-shot buttons runs.
     ///
-    /// Five LB chords are bindable: `lb_a`, `lb_down`, `lb_left`, `lb_right`, `lb_up`. Start initializes
+    /// Six LB chords are bindable: `lb_a`, `lb_down`, `lb_left`, `lb_right`, `lb_up`, `lb_y`. Start initializes
     /// the robot up and toggles the policy, the D-pad changes what the sticks mean, held Select
     /// cuts torque and powers the robot off — and the button that stops a robot is the one worth
     /// not being able to lose.
@@ -925,7 +925,7 @@ enum PadCommand {
     /// policy list` names them — and an empty name switches the button off. `padd` notices
     /// within a second; nothing needs restarting.
     Bind {
-        /// `lb_a`, `lb_down`, `lb_left`, `lb_right` or `lb_up`. The analog triggers are the
+        /// `lb_a`, `lb_down`, `lb_left`, `lb_right`, `lb_up` or `lb_y`. The analog triggers are the
         /// mouth and the quack.
         button: String,
         /// A skill this robot has, or `""` to leave the button doing nothing.
@@ -969,6 +969,10 @@ enum PadCommand {
         /// Which pad, when more than one is in pairing mode — or when it is hardware the robot does
         /// not recognise as a gamepad. `pad pair` prints the addresses it saw when it refuses.
         mac: Option<String>,
+
+        /// BETOP Xbox classic Bluetooth compatibility (requires an explicit MAC).
+        #[arg(long, requires = "mac")]
+        betop_classic: bool,
 
         /// How long to look, in seconds.
         #[arg(long, value_name = "SECONDS")]
@@ -4848,6 +4852,7 @@ fn robot_skills(robot_socket: &Path) -> Option<Vec<String>> {
     let result = client
         .call(&proto::Call::RobotSubscribe(proto::SubscribeParams {
             hz: Some(1),
+            ..Default::default()
         }))
         .ok()?;
     let ack: proto::SubscribeResult = result.result_as().ok()?;
@@ -4860,8 +4865,9 @@ fn run_pad(socket: &Path, config: &Path, command: PadCommand) -> Result<(), Fail
 
     let (call, json) = match &command {
         PadCommand::Status { json } => (proto::Call::PadStatus, *json),
-        PadCommand::Pair { mac, timeout, json } => (
+        PadCommand::Pair { mac, timeout, json, betop_classic } => (
             proto::Call::PadPair(proto::PadPairParams {
+                betop_classic: *betop_classic,
                 mac: mac.clone(),
                 timeout_seconds: *timeout,
             }),
@@ -4891,7 +4897,7 @@ fn run_pad(socket: &Path, config: &Path, command: PadCommand) -> Result<(), Fail
     // Held until this function returns, so `btd` is restored on every path out including the
     // failures. See `BtdPaused` — temporary, and only for `pair`: `status` and `forget` neither
     // need the radio quiet nor should disturb it.
-    let _btd = matches!(command, PadCommand::Pair { .. }).then(BtdPaused::for_pairing);
+    let _btd = matches!(command, PadCommand::Pair { betop_classic: false, .. }).then(BtdPaused::for_pairing);
 
     let result = result_of(client.call(&call)?)?;
     if json {
@@ -4991,8 +4997,10 @@ fn report_pair(result: &serde_json::Value) -> Result<(), Failure> {
     match decode::<proto::PadPairResult>(result)? {
         proto::PadPairResult::Paired { pad } => {
             println!("paired  {} {}", pad.name, pad.mac);
-            if pad.connected {
-                println!("padd is driving from it now.");
+            if pad.connected && pad.input_ready == Some(true) {
+                println!("bonded and connected; input device ready. Check padd status before driving.");
+            } else if pad.connected {
+                println!("bonded and connected; input device not yet confirmed.");
             } else {
                 // Bonded but not connected yet, which is normal for a second or two. Saying so
                 // beats printing nothing where "it works" should be.
@@ -5680,6 +5688,14 @@ mod head_imu_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn betop_pairing_is_opt_in_and_requires_a_mac() {
+        use clap::Parser;
+        assert!(super::Cli::try_parse_from(["robotctl", "pad", "pair"]).is_ok());
+        assert!(super::Cli::try_parse_from(["robotctl", "pad", "pair", "--betop-classic"]).is_err());
+        assert!(super::Cli::try_parse_from(["robotctl", "pad", "pair", "AA:BB:CC:DD:EE:FF", "--betop-classic"]).is_ok());
+    }
+
 
     // ── robotctl logs ────────────────────────────────────────────────────
 

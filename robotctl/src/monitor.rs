@@ -323,6 +323,7 @@ pub fn run(
             proto::Id::Number(SUBSCRIBE_ID),
             &proto::Call::RobotSubscribe(proto::SubscribeParams {
                 hz: (hz > 0).then_some(hz),
+                ..Default::default()
             }),
         )
     };
@@ -4930,6 +4931,7 @@ mod tests {
 
     fn a_state() -> proto::RobotState {
         proto::RobotState {
+            mouth_output: None,
             t: 1.0,
             movement: proto::MoveState {
                 requested: [0.0; 3],

@@ -1,0 +1,26 @@
+[Unit]
+Description=OpenChicken exclusive Bluetooth or console control
+After=bluetooth.service robotd.service
+Wants=bluetooth.service padd.service
+Before=padd.service openchicken-agent.service
+
+[Service]
+Type=notify
+User=root
+Group=openchicken1
+WorkingDirectory=/home/openchicken1/openchicken_deploy/current/reference/radxa
+RuntimeDirectory=openchicken-control-source
+RuntimeDirectoryMode=0755
+ExecStart=/usr/bin/python3 -B /home/openchicken1/openchicken_deploy/current/reference/radxa/control_source.py
+TimeoutStartSec=60
+TimeoutStopSec=5
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+ProtectHome=read-only
+ReadWritePaths=/home/openchicken1/openchicken_deploy/config
+ProtectSystem=full
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

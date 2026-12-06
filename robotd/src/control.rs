@@ -770,6 +770,83 @@ mod tests {
 
     #[test]
     #[ignore = "requires ONNX Runtime >= 1.23"]
+    fn tracking_uses_existing_output_tuning_and_skill_lifecycle() {
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../openchicken-control/tests/fixtures");
+        let policy = Policy::load(
+            &openchicken_control::policy::PolicyPaths {
+                walk: fixtures.join("feedforward.onnx"),
+                skills: vec![fixtures.join("tracking.onnx")],
+                ..Default::default()
+            },
+            0.05,
+        )
+        .unwrap();
+        let tuning = Tuning {
+            action_scale: 0.6,
+            ..Tuning::default()
+        };
+        let skills = SkillTuning {
+            skills: vec![robotd_params::SkillDef {
+                name: "tracking".into(),
+                duration: 0.04,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut controller = Controller::new(policy, tuning, skills);
+        let mut sensors = openchicken_control::Sensors::default();
+        sensors.imu.gyro[0] = 0.1;
+        let command = Command::default();
+        controller.start_skill(0).unwrap();
+        let first = controller
+            .step(&sensors, &command, false, 0.02, 1.2)
+            .unwrap();
+        assert_eq!(first.label, "tracking");
+        let raw = Observation::scatter_action(&controller.last_action);
+        for joint in 0..NUM_JOINTS {
+            let target = DEFAULT_POSITION[joint] + 0.6 * 1.2 * raw[joint];
+            assert!((first.targets[joint] - target).abs() < 1e-9);
+        }
+        sensors.imu.gyro[0] = 0.2;
+        let second = controller
+            .step(&sensors, &command, false, 0.02, 1.2)
+            .unwrap();
+        assert_eq!(controller.last_action[13], 1.0, "tracking frame advanced");
+        let raw = Observation::scatter_action(&controller.last_action);
+        for joint in 0..NUM_JOINTS {
+            let alpha = if HEAD_JOINTS.contains(&joint) {
+                0.5
+            } else {
+                0.7
+            };
+            let target = DEFAULT_POSITION[joint] + 0.6 * 1.2 * raw[joint];
+            let filtered = alpha * target + (1.0 - alpha) * first.targets[joint];
+            assert!((second.targets[joint] - filtered).abs() < 1e-9);
+        }
+        let expired = controller
+            .step(&sensors, &command, false, 0.02, 1.2)
+            .unwrap();
+        assert_eq!(expired.label, "walk");
+        assert!(!expired.busy);
+        controller.start_skill(0).unwrap();
+        controller
+            .step(&sensors, &command, false, 0.02, 1.2)
+            .unwrap();
+        assert_eq!(controller.last_action[13], 0.0, "restart begins at frame zero");
+        assert_eq!(controller.last_action[10], 0.0, "previous action cleared on entry");
+        controller.reset();
+        controller.stop_moves();
+        assert!(!controller.busy());
+        controller.start_skill(0).unwrap();
+        controller
+            .step(&sensors, &command, false, 0.02, 1.2)
+            .unwrap();
+        assert_eq!(controller.last_action[13], 0.0, "explicit stop discards the old phase");
+    }
+
+    #[test]
+    #[ignore = "requires ONNX Runtime >= 1.23"]
     fn recurrent_memory_resets_with_controller_feedback() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../openchicken-control/tests/fixtures/lstm.onnx");

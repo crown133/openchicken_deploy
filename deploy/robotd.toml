@@ -287,6 +287,11 @@ mode = "walk"
 # ~10 s, so a load sag cannot trip it; reaching 6.6 requires a genuinely spent pack.
 # battery_empty_shutdown = true
 
+# Physical mouth backend. The original ID34 mouth remains the default.
+# OpenChicken with J15/J16 PWM uses backend = "pwm" and PWM service API 3.
+[mouth]
+backend = "dxl"
+
 [audio]
 # The robot's voice (the seeded synth bank under /var/lib/robot/sounds — rendered by the
 # release's postinstall, `sounds ensure-bank`) and its ear (the petting classifier on the

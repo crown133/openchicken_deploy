@@ -1,6 +1,7 @@
 [Unit]
 Description=OpenChicken unified Bluetooth gamepad client
-After=robotd.service bluetooth.service
+After=robotd.service bluetooth.service openchicken-control-source.service
+BindsTo=openchicken-control-source.service
 
 [Service]
 Type=exec
@@ -9,6 +10,7 @@ Group=openchicken1
 SupplementaryGroups=input
 WorkingDirectory=/home/openchicken1/openchicken_deploy/current
 ExecCondition=/home/openchicken1/openchicken_deploy/current/bin/padd --config /home/openchicken1/openchicken_deploy/config/robotd.toml --should-run
+ExecCondition=/usr/bin/python3 -B /home/openchicken1/openchicken_deploy/current/reference/radxa/control_source.py --native-allowed
 ExecStart=/home/openchicken1/openchicken_deploy/current/bin/padd --socket /run/robotd/robotd.sock --config /home/openchicken1/openchicken_deploy/config/robotd.toml --tap-socket /run/padd/pad.sock
 RuntimeDirectory=padd
 Restart=always

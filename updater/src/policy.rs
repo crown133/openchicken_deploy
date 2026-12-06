@@ -880,14 +880,15 @@ mod tests {
         );
     }
 
-    /// The whole point of reading the manifest: a 51-D policy is refused before 800 KB is
-    /// downloaded and before the robot is asked to run it. `robotd` would refuse it at load
-    /// anyway — this is the same answer, arriving where somebody can act on it.
     #[test]
-    fn a_policy_the_manifest_says_is_the_wrong_shape_is_refused() {
-        let m = manifest(serde_json::json!({ "obs_len": 51, "action_len": 14 }));
+    fn observation_contract_is_checked_by_the_onnx_loader() {
+        for width in [48, 51, 61] {
+            let m = manifest(serde_json::json!({ "obs_len": width, "action_len": 14 }));
+            assert!(m.incompatibility(here()).is_none());
+        }
+        let m = manifest(serde_json::json!({ "obs_len": 48, "action_len": 15 }));
         let why = m.incompatibility(here()).expect("refused");
-        assert!(why.contains("51") && why.contains("61"), "{why}");
+        assert!(why.contains("15 actions"), "{why}");
     }
 
     /// The model-API rule from `updater-design.md` §5.5, finally doing something: a policy needing
@@ -1090,8 +1091,8 @@ pub fn origin_of_repo(repo: &str) -> &'static str {
 /// better error than the same refusal arriving at load. A manifest that lies is caught there, by
 /// the check that has always been the real one.
 ///
-/// The shape is the convention the published openchicken policies already use, and everything is
-/// optional because a repo is under no obligation to carry any of it.
+/// Everything is optional because a repo is under no obligation to carry any of it.
+/// Observation shapes are checked against the actual ONNX interface at load.
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 #[serde(default)]
 pub struct PolicyManifest {
@@ -1156,7 +1157,6 @@ pub struct ManifestRobot {
 /// publishes a policy — `openchicken_control` asserts at compile time that its own constants agree.
 #[derive(Debug, Clone, Copy)]
 pub struct Expectations {
-    pub obs_len: usize,
     pub action_len: usize,
     pub model_api: u32,
     pub robot_model: &'static str,
@@ -1170,7 +1170,6 @@ impl Expectations {
     /// thing to be doing, and the load will check it properly when the loop comes back.
     pub fn here(model_api: Option<u32>) -> Self {
         Self {
-            obs_len: crate::proto::POLICY_OBS_LEN,
             action_len: crate::proto::POLICY_ACTION_LEN,
             model_api: model_api.unwrap_or(1),
             robot_model: crate::proto::ROBOT_MODEL,
@@ -1181,18 +1180,10 @@ impl Expectations {
 impl PolicyManifest {
     /// Refuse a policy the manifest itself says will not work here.
     ///
-    /// Only refuses on a claim that is *present and wrong*. A manifest with no `obs_len` is not
-    /// evidence of anything, and refusing on absence would reject every repo that does not follow
-    /// a convention nobody has published.
+    /// Only refuses incompatible action count, model API or robot claims that are present.
     pub fn incompatibility(&self, expected: Expectations) -> Option<String> {
-        if let Some(obs) = self.obs_len
-            && obs != expected.obs_len
-        {
-            return Some(format!(
-                "its manifest says observation width {obs}, and this robot builds {}",
-                expected.obs_len
-            ));
-        }
+        // Native and tracking models have different inputs. A scalar obs_len cannot
+        // describe both; robotd checks the actual ONNX names, shapes and types at load.
         if let Some(actions) = self.action_len
             && actions != expected.action_len
         {

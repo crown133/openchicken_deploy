@@ -1,0 +1,10 @@
+{
+  "source_path": "/home/cyz/openchicken/artifacts/rooster_crow_20261104/Rooster_Crow_3s.wav",
+  "source_sha256": "efba610a25001b10dc92efde4f41810bf84dabc91db1f713e0333e33ac8638dc",
+  "source_bytes": 576044,
+  "source": "User-provided WAV; license not asserted",
+  "conversion": "48 kHz PCM16 stereo to mono: 0.5 * left + 0.5 * right; no additional gain",
+  "duration_seconds": 3.0,
+  "asset_sha256": "fa70341e15d5beedda9057242aefe0b51a9c0b8ba4c425d21b41a6567bb79c8a",
+  "asset_bytes": 288044
+}

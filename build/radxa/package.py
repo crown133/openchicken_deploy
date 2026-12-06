@@ -1,7 +1,6 @@
 """Package compiled ARM64 binaries for manual deployment, without install hooks."""
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
 import shutil
@@ -9,15 +8,15 @@ import struct
 import subprocess
 import tarfile
 
+from run import BRIDGE_FILES
+
 SOURCE = Path('/src')
 WORK = Path('/work')
 RELEASE = WORK / 'target/aarch64-unknown-linux-gnu/release'
 NAMES = ['robotd', 'robotctl', 'updaterd', 'configd', 'btd', 'padd', 'netpadd',
          'mediad', 'sounds', 'pet-detect', 'pet-features', 'tofd', 'nfcd']
-version = re.search(r'\[workspace.package\]\s*version\s*=\s*"([^"]+)"',
-                    (SOURCE / 'Cargo.toml').read_text()).group(1)
-name = f'openchicken-{version}-radxa-arm64'
-bundle = WORK / 'output' / name
+metadata = json.loads((WORK / 'build-input.json').read_text())
+bundle = WORK / ('openchicken-' + metadata['build_id'])
 bundle.mkdir(exist_ok=False)
 (bundle / 'bin').mkdir()
 reports = []
@@ -46,20 +45,25 @@ for source, dest in [
     target = bundle / dest
     target.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(SOURCE / source, target)
-for folder in ['robotd', 'updater', 'configd', 'btd', 'padd', 'netpadd', 'mediad', 'tof', 'nfc']:
-    for source in (SOURCE / folder / 'systemd').glob('*.service'):
-        target = bundle / 'reference/systemd' / source.name
+for source in (SOURCE / 'deploy/radxa').iterdir():
+    if source.suffix == '.service' or source.name in ('open_runtime_pin31.py', 'pwm_calibration.py', 'control_source.py', 'robotd-mouth.toml'):
+        target = bundle / 'reference/radxa' / source.name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, target)
+for name in BRIDGE_FILES:
+    target = bundle / 'console' / name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(Path('/bridge') / name, target)
 
 (bundle / 'runtime-dependencies.json').write_text(json.dumps(reports, indent=2) + '\n')
-metadata = {'version': version, 'target': 'aarch64-unknown-linux-gnu',
-            'robot_os_record': 'Armbian 26.8.1 / Debian 13 trixie, Radxa ZERO 3 RK3566',
-            'rust': subprocess.check_output(['rustc', '--version'], text=True).strip(),
-            'revision': os.environ.get('OPENCHICKEN_REVISION', 'unknown'),
-            'build_time': os.environ.get('OPENCHICKEN_BUILD_TIME', 'unknown'),
-            'signed_updater_release': False, 'robot_tested': False,
-            'install_hooks': False, 'binaries': NAMES}
+metadata.update(
+    rust=subprocess.check_output(['rustc', '--version'], text=True).strip(),
+    signed_updater_release=False, robot_tested=False, install_hooks=False, binaries=NAMES,
+    service_profiles={'runtime': ['tofd.service', 'robotd.service', 'openchicken-agent.service'],
+                      'native_pad': ['configd.service', 'padd.service']},
+    required_runtime={'python': '>=3.11', 'pyzmq': '27.1.0', 'onnxruntime': '1.28.0',
+                      'elf_dependencies': 'runtime-dependencies.json'},
+)
 (bundle / 'build-info.json').write_text(json.dumps(metadata, indent=2) + '\n')
 shutil.copy2(SOURCE / 'README.md', bundle / 'README.md')
 for filename in ['packages.tsv', 'rust-targets.txt', 'source-manifest.json',
@@ -68,9 +72,10 @@ for filename in ['packages.tsv', 'rust-targets.txt', 'source-manifest.json',
 files = sorted(path for path in bundle.rglob('*') if path.is_file())
 (bundle / 'SHA256SUMS').write_text(''.join(
     f'{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(bundle)}\n' for p in files))
-archive = bundle.parent / (bundle.name + '.tar.gz')
+archive = WORK / 'output' / (bundle.name + '.tar.gz')
 with tarfile.open(archive, 'w:gz') as tar:
     tar.add(bundle, arcname=bundle.name)
 archive.with_name(archive.name + '.sha256').write_text(
     f'{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n')
+shutil.copy2(bundle / 'build-info.json', archive.parent / 'build-info.json')
 print(archive)

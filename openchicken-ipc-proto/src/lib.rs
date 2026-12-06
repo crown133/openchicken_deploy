@@ -477,9 +477,17 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// v48: OpenChicken unified pad chords. `pad.bind` / `pad.bindings` now use
 /// lb_a, lb_down, lb_left, lb_right, lb_up; LB+B is reserved for relax.
 /// Deploy robotd, robotctl and the pad clients together; the RPC envelope is unchanged.
-pub const API_VERSION: u32 = 48;
+/// v49: policy loading also accepts embedded tracking history/time_step -> action.
+/// RPC fields and native 61D policy manifests are unchanged. Upgrade robotd and clients together.
+///
+/// # v51 — held rooster voice
+/// `robot.sound` with `tag: chirp, hold: true/false` starts/renews/releases a continuously
+/// synthesized crow. Chirp without hold and the boot greeting retain their recorded audio.
+/// v53: optional `pad.lb_y` adds a configurable LB+Y skill chord; empty by default.
+/// v54: monitoring subscribers may request partial robot.state frames during startup.
+pub const API_VERSION: u32 = 54;
 
-/// The observation width every policy this robot family runs is built against.
+/// The observation width of the native policy family and its published manifests.
 ///
 /// Here rather than only in `openchicken_control` because it is a **contract with whoever publishes a
 /// policy**, not an implementation detail: it is what a repo's manifest declares, what
@@ -741,6 +749,8 @@ pub mod method {
     /// like the mouth) or the ride ends; `hold: false` releases it deliberately. The two
     /// endings differ: a deliberate release cuts the ride, a hold that stops arriving plays
     /// it out through its end segment.
+    /// `chirp` with an explicit hold uses the continuous rooster voice; release and expiry
+    /// both finish its tail. Without hold, chirp remains the recorded one-shot.
     ///
     /// Refused, with a reason, by a robot that has no voice — audio disabled, or no bank
     /// rendered. Sounds are never refused for circumstance (a chirp out of a fallen robot
@@ -1926,7 +1936,7 @@ pub mod test_support {
                 slot: Some("walk".into()),
                 path: Some("/var/lib/robot/policies/bouncy.onnx".into()),
             }),
-            Call::RobotSubscribe(SubscribeParams { hz: Some(10) }),
+            Call::RobotSubscribe(SubscribeParams { hz: Some(10), ..Default::default() }),
             Call::NetStatus,
             Call::NetScan,
             Call::NetConnect(NetConnectParams {
@@ -1956,6 +1966,7 @@ pub mod test_support {
             }),
             Call::PadStatus,
             Call::PadPair(PadPairParams {
+                betop_classic: false,
                 mac: Some("78:86:2E:BB:13:28".into()),
                 timeout_seconds: Some(20),
             }),
@@ -2358,9 +2369,10 @@ impl SoundTag {
 #[serde(deny_unknown_fields)]
 pub struct SoundParams {
     pub tag: SoundTag,
-    /// Only meaningful for [`SoundTag::Wheee`]: `Some(true)` starts/keeps the ride,
+    /// For [`SoundTag::Wheee`] and [`SoundTag::Chirp`]: `Some(true)` starts/keeps the held voice,
     /// `Some(false)` releases it. The hold decays on its own if the trues stop arriving,
-    /// so a client that dies mid-ride does not leave the robot going "wheee" forever.
+    /// so a client that dies mid-ride does not leave a voice sounding forever.
+    /// Chirp with no hold still plays the existing rooster recording once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold: Option<bool>,
 }
@@ -2956,6 +2968,9 @@ impl PolicySearchHit {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SubscribeParams {
+    /// Include observation-only frames with bringup=Waiting and nullable joint entries.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub startup_feedback: bool,
     /// Absent means every tick.
     pub hz: Option<u32>,
 }
@@ -3223,6 +3238,9 @@ pub struct SetPairingPinParams {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PadPairParams {
+    /// Explicit opt-in for BETOP Xbox BR/EDR discovery; requires a MAC.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub betop_classic: bool,
     /// Which pad, when the address is already known. **Omit it in the normal case**: the point of
     /// this call is not having to find a MAC address first, so the robot looks for a pad that
     /// is in pairing mode and takes it. Supplying one narrows the search to that address, which
@@ -3957,6 +3975,22 @@ impl IntentResult {
     }
 }
 
+/// PWM mouth command and output status. No measured position feedback.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MouthOutputState {
+    pub backend: String,
+    pub target_open: Option<f64>,
+    pub available: bool,
+    pub inhibited: bool,
+    pub awaiting_neutral: bool,
+    pub enabled: Option<bool>,
+    pub interface: Option<String>,
+    pub pulse_us: Option<u32>,
+    pub owner: Option<String>,
+    pub feedback: bool,
+    pub error: Option<String>,
+}
+
 /// What the robot is doing, pushed as [`method::ROBOT_STATE`].
 ///
 /// **It reports what was refused, not just what happened.** Safety clamps things
@@ -3965,6 +3999,8 @@ impl IntentResult {
 /// `requested` rather than the stream carrying only outcomes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RobotState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mouth_output: Option<MouthOutputState>,
     /// Existing loop state, published for consumers rather than reconstructed there.
     #[serde(default)]
     pub enabled: bool,
@@ -4441,7 +4477,10 @@ pub struct Pad {
     /// As the pad calls itself — "Xbox Wireless Controller". Empty when BlueZ has no name for it
     /// yet, which happens between discovery and pairing.
     pub name: String,
-    /// Bonded: keys exchanged, so it can reconnect without pairing again.
+    /// Whether a matching kernel input event device exists. None means not checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_ready: Option<bool>,
+    /// Bonded: keys persisted, so it can reconnect without pairing again.
     pub paired: bool,
     /// Trusted: BlueZ accepts its connection **without anyone approving it**, which is what makes
     /// the pad work after a reboot with nobody logged in. A paired-but-untrusted pad looks paired
@@ -4681,7 +4720,7 @@ pub struct SkillsResult {
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PadBindParams {
-    /// `"lb_a"`, `"lb_down"`, `"lb_left"`, `"lb_right"` or `"lb_up"`. A string like a slot: a
+    /// `"lb_a"`, `"lb_down"`, `"lb_left"`, `"lb_right"`, `"lb_up"` or `"lb_y"`. A string like a slot: a
     /// button this build does not have should be refused with the list of ones it does.
     pub button: String,
     /// Three states in one field, the same shape [`LoadPolicyParams`] uses for a path.
@@ -6473,6 +6512,7 @@ mod tests {
         // Only the fields this test is about; everything else is `a_state()`'s business, so
         // the next field added to `RobotState` does not have to be typed out again here.
         let state = RobotState {
+            mouth_output: None,
             movement: MoveState {
                 requested: [0.4, 0.0, 0.0],
                 applied: [0.15, 0.0, 0.0],
@@ -6558,6 +6598,7 @@ mod tests {
     /// — so an additive field is one line here rather than one line per test.
     fn a_state() -> RobotState {
         RobotState {
+            mouth_output: None,
             t: 1.5,
             movement: MoveState {
                 requested: [0.0; 3],

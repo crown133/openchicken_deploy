@@ -76,6 +76,7 @@ pub struct Params {
     pub policy: PolicyParams,
     pub safety: SafetyParams,
     pub audio: AudioParams,
+    pub mouth: MouthParams,
     pub theremin: ThereminParams,
     pub pickup: PickupParams,
     pub head_imu: HeadImuParams,
@@ -112,6 +113,15 @@ pub struct Params {
     /// The pad over UDP: `netpadd` reads this, and so does `padd`, to know whether to stand down.
     pub netpad: NetpadParams,
 }
+
+/// Physical backend of robot.mouth; DXL preserves the original ID34 mouth.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MouthBackend { #[default] Dxl, Pwm }
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct MouthParams { pub backend: MouthBackend }
 
 /// The pad's walking speed limits: what full stick deflection asks for, per axis and per
 /// direction.
@@ -258,6 +268,7 @@ pub struct PadParams {
     pub lb_left: String,
     pub lb_right: String,
     pub lb_up: String,
+    pub lb_y: String,
 }
 
 impl Default for PadParams {
@@ -268,12 +279,13 @@ impl Default for PadParams {
             lb_left: "kick_left".to_owned(),
             lb_right: "kick_right".to_owned(),
             lb_up: "roulade".to_owned(),
+            lb_y: String::new(),
         }
     }
 }
 
 impl PadParams {
-    pub const BUTTONS: [&'static str; 5] = ["lb_a", "lb_down", "lb_left", "lb_right", "lb_up"];
+    pub const BUTTONS: [&'static str; 6] = ["lb_a", "lb_down", "lb_left", "lb_right", "lb_up", "lb_y"];
 
     pub fn skill(&self, button: &str) -> Option<&str> {
         Some(match button {
@@ -282,6 +294,7 @@ impl PadParams {
             "lb_left" => &self.lb_left,
             "lb_right" => &self.lb_right,
             "lb_up" => &self.lb_up,
+            "lb_y" => &self.lb_y,
             _ => return None,
         })
     }
@@ -293,6 +306,7 @@ impl PadParams {
             "lb_left" => &mut self.lb_left,
             "lb_right" => &mut self.lb_right,
             "lb_up" => &mut self.lb_up,
+            "lb_y" => &mut self.lb_y,
             _ => return false,
         };
         *slot = skill.to_owned();
@@ -3144,6 +3158,7 @@ mod tests {
         assert_eq!(pad.lb_left, "kick_left");
         assert_eq!(pad.lb_right, "kick_right");
         assert_eq!(pad.lb_up, "roulade");
+        assert_eq!(pad.lb_y, "");
     }
 
     /// **The D-pad stopped being bindable, and a robot still carrying the old key boots.** It is

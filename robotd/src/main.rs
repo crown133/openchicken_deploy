@@ -29,6 +29,7 @@ mod pickup;
 mod posture;
 mod soc;
 mod sound;
+mod mouth;
 mod theremin;
 mod vetbook;
 
@@ -537,6 +538,12 @@ fn drop_unloadable_overrides_with(
     }
 }
 
+#[derive(Clone)]
+enum StateFrame {
+    Running(proto::RobotState),
+    Waiting(Arc<proto::Request>),
+}
+
 struct RobotState {
     /// Epoch for every timestamp below. `Instant` so the clock cannot go backwards.
     started: Instant,
@@ -596,7 +603,8 @@ struct RobotState {
     /// Wakes the LED task now, rather than at its next second — a flashlight press, the shutdown.
     leds_changed: tokio::sync::Notify,
     /// Fan-out for `robot.state`. Bounded and lossy by design — see [`STATE_BUFFER`].
-    state_tx: tokio::sync::broadcast::Sender<proto::RobotState>,
+    state_tx: tokio::sync::broadcast::Sender<StateFrame>,
+    waiting_for_feedback: AtomicBool,
     /// What `btd` should be advertising, published when it changes.
     ///
     /// A broadcast channel like the state stream, and for the same reason: `btd` subscribes, and a
@@ -609,8 +617,7 @@ struct RobotState {
     head_imu_tx: tokio::sync::broadcast::Sender<proto::HeadImuFrame>,
     /// What a `head_imu.stream` subscriber is told before the frames: the chip, or why none.
     head_imu: head_imu::HeadImuStatus,
-    /// Which board this robot is (`[board] version`). Decides the body IMU's mount.
-    board: robotd_params::board::Board,
+    mouth_backend: robotd_params::MouthBackend,
     /// Why the policy is not loaded, if it is not. Set once at startup; the loop keeps
     /// running and holds the pose, so a broken bundle is a rollback rather than a crash.
     policy_error: ArcSwapOption<String>,
@@ -749,10 +756,11 @@ impl RobotState {
             has_flashlight: leds::flashlight_fitted(),
             leds_changed: tokio::sync::Notify::new(),
             state_tx: tokio::sync::broadcast::Sender::new(STATE_BUFFER),
+            waiting_for_feedback: AtomicBool::new(false),
             chorale_tx: tokio::sync::broadcast::Sender::new(8),
             head_imu_tx: tokio::sync::broadcast::Sender::new(head_imu::FRAME_BUFFER),
             head_imu: head_imu::HeadImuStatus::new(),
-            board: params.board.version,
+            mouth_backend: params.mouth.backend,
             policy_error: ArcSwapOption::empty(),
             policy_change_error: ArcSwapOption::empty(),
             policies: ArcSwap::from_pointee(PolicyNames::of(&params.policy.resolved())),
@@ -1058,6 +1066,7 @@ async fn main() -> ExitCode {
     openchicken_ipc_proto::log_startup_identity!("robotd");
 
     let mut state = RobotState::new(&params, &params_path, args.unhealthy, args.busy);
+    *state.waiting_for_feedback.get_mut() = !args.fake && args.sim.is_none();
     let vetbook_path = args.vetbook.clone().or_else(|| {
         (!args.fake && args.sim.is_none()).then(|| PathBuf::from(vetbook::DEFAULT_PATH))
     });
@@ -1073,6 +1082,13 @@ async fn main() -> ExitCode {
 
     let intents = Arc::new(Intents::new());
 
+    // A fake/sim run never opens the real PWM socket.
+    let _mouth_worker = if params.mouth.backend == robotd_params::MouthBackend::Pwm && !args.fake && args.sim.is_none() {
+        match mouth::start(Arc::clone(&intents.mouth)) {
+            Ok(worker) => Some(worker),
+            Err(e) => { tracing::error!(error=%e, "cannot start mouth output"); return ExitCode::FAILURE; }
+        }
+    } else { None };
     start_head_imu(&state, &params, args.fake || args.sim.is_some());
 
     // The real thing. `setsid` detaches the command from this process's cgroup, so the
@@ -1133,6 +1149,7 @@ async fn main() -> ExitCode {
 
     // Ask the loop to stop and let it finish the tick it is in, rather than aborting
     // mid-transaction and leaving a half-written packet on the bus.
+    intents.mouth.shutdown();
     state.shutdown.store(true, Ordering::Relaxed);
     state.leds_changed.notify_one();
     let _ = control.join();
@@ -1155,6 +1172,7 @@ fn run_init(params: &Params, duration: Duration) -> ExitCode {
     let opened = open_bus(
         &params.bus,
         params.board.version,
+        params.mouth.backend,
         0,
         &mut Vec::new(),
         &mut adopted,
@@ -1279,11 +1297,15 @@ fn spawn_control_thread(
                 // The voice works while the bus does not: a robot waiting on unplugged servos
                 // still quacks. Stopped before the loop starts, which then owns the speaker.
                 let waiting_voice = WaitingVoice::start(&params, Arc::clone(&intents));
-                let io = open_bus_waiting(&bus, &state).await;
-                drop(waiting_voice);
-                if let Some(io) = io {
-                    control_loop(io, state, intents, params, params_path, period, poweroff).await;
-                }
+                let startup_state = Arc::clone(&state);
+                let publish = params.control.publish_velocity_and_load;
+                let start = async move |config| {
+                    let result = open_bus_waiting(&bus, &startup_state, publish).await;
+                    drop(waiting_voice);
+                    let (io, pose) = result?;
+                    Some((Safety::new(io, config), pose))
+                };
+                control_loop_from(start, state, intents, params, params_path, period, poweroff).await;
             });
         })
 }
@@ -1319,7 +1341,7 @@ impl WaitingVoice {
         let audio = params.audio.resolve_devices(&robotd_params::alsa_card_ids(
             &std::fs::read_to_string("/proc/asound/cards").unwrap_or_default(),
         ));
-        let mut voice = sound::Sound::new(params.audio.bank.clone(), audio.playback);
+        let mut voice = sound::Sound::new(params.audio.bank.clone(), audio.playback).with_mouth(Arc::clone(&intents.mouth));
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stop);
         let thread = std::thread::Builder::new()
@@ -1365,51 +1387,93 @@ type BusIo = FakeIo;
 /// one to abandon the control loop over.
 ///
 /// Returns `None` only if shutdown is requested while waiting.
-async fn open_bus_waiting(bus: &params::Bus, state: &RobotState) -> Option<BusIo> {
+#[cfg(target_os = "linux")]
+async fn open_bus_waiting(bus: &params::Bus, state: &RobotState, publish_measurements: bool) -> Option<(BusIo, [f64; NUM_JOINTS])> {
+    use openchicken_control::{bus::StartupDevices, model::JOINT_IDS};
+    let mouth = state.mouth_backend == robotd_params::MouthBackend::Dxl;
+    let mut devices = StartupDevices::default();
+    let mut retry = Instant::now();
     let mut attempt = 0u32;
+    let mut ticker = tokio::time::interval(Duration::from_micros(state.period_us));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     while !state.shutdown.load(Ordering::Relaxed) {
-        // Logging lives in `open_bus`, which is chatty by design on the first attempt and
-        // quiet thereafter — a board waiting overnight must not fill the journal.
-        let mut missing = Vec::new();
-        let mut imu_missing = false;
-        let mut adopted = None;
-        let opened = open_bus(bus, state.board, attempt, &mut missing, &mut adopted);
-        // Written down whether or not the rest of the bring-up works: the servo is in the joint
-        // now, flashed to its ID, and the next attempt will not see it as new.
-        if let Some(id) = adopted {
-            state.vetbook.adopted(id);
+        ticker.tick().await;
+        let probe = Instant::now() >= retry;
+        if probe {
+            devices.retry_open(&bus.port);
+            retry = Instant::now() + STARTUP_RETRY_INTERVAL;
         }
-        if let Some(mut io) = opened {
-            match imu_answers(&mut io, attempt) {
-                Some(true) => {
-                    state.startup_bus_failures.store(0, Ordering::Relaxed);
-                    state.startup_missing.store(Arc::new(Vec::new()));
-                    state.startup_imu_missing.store(false, Ordering::Relaxed);
-                    return Some(io);
+        let group = devices.group(mouth);
+        let mut group_error = group.as_ref().err().map(ToString::to_string);
+        let readings = group.unwrap_or([None; NUM_JOINTS]);
+        let responding = readings.map(|r| r.is_some());
+        let missing: Vec<u8> = JOINT_IDS.iter().copied().enumerate()
+            .filter(|(i, _)| (mouth || *i != openchicken_control::model::MOUTH_INDEX) && !responding[*i])
+            .map(|(_, id)| id).collect();
+
+        // The body IMU owns an independent I2C bus. Even a UART failure reaches this read.
+        let mut imu = None;
+        if let Some(chip) = devices.imu.as_mut() {
+            match chip.sample() {
+                Ok(sample) if chip.stale.run == 0 && chip.ready() => {
+                    imu = Some(proto::ImuState {
+                        quat: sample.quat, gyro: sample.gyro, accel: chip.accel, temp_c: chip.temp_c,
+                    });
                 }
-                Some(false) => imu_missing = true,
-                // The ping itself failed: a bus fault, not an answer, so health keeps the
-                // generic wording rather than send someone looking for an unplugged board.
-                None => {}
+                Ok(_) => {}
+                Err(_) => devices.imu = None,
             }
         }
-        attempt += 1;
-        // Published before sleeping, so `robot.health` can name the cause immediately — and
-        // which servos, when some answered and these did not, or that it is the IMU board.
-        state.startup_missing.store(Arc::new(missing));
-        state
-            .startup_imu_missing
-            .store(imu_missing, Ordering::Relaxed);
-        state.startup_bus_failures.store(attempt, Ordering::Relaxed);
-
-        // Nothing to retry on a platform that has no bus at all.
-        if !cfg!(target_os = "linux") {
-            return None;
+        state.startup_imu_missing.store(devices.imu.is_none(), Ordering::Relaxed);
+        if group_error.is_none() && missing.is_empty() && imu.is_some()
+            && let Some(mut io) = devices.take_bus(mouth, bus.fast_sync_read)
+        {
+            let mut adopted = None;
+            let checked = verify_bus(&mut io, bus, attempt, &mut Vec::new(), &mut adopted);
+            if let Some(id) = adopted { state.vetbook.adopted(id); }
+            // This tick already consumed a fresh IMU record. The configured bus
+            // must accept a full read, but the FIFO need not fill twice in one tick.
+            if checked && imu_answers(&mut io, attempt) == Some(true)
+                && let Ok(sample) = io.read()
+            {
+                state.startup_bus_failures.store(0, Ordering::Relaxed);
+                state.startup_missing.store(Arc::new(Vec::new()));
+                state.waiting_for_feedback.store(false, Ordering::Release);
+                return Some((io, sample.positions));
+            }
+            group_error = Some("normal bus verification failed".to_owned());
+            devices.retry_bus(io);
         }
-        tokio::time::sleep(STARTUP_RETRY_INTERVAL).await;
+        if probe {
+            attempt = attempt.saturating_add(1);
+            state.startup_bus_failures.store(attempt, Ordering::Relaxed);
+        }
+        // Transport failure cannot identify individual missing motors.
+        let missing_ids = group_error.is_none().then_some(missing);
+        state.startup_missing.store(Arc::new(missing_ids.clone().unwrap_or_default()));
+        if state.state_tx.receiver_count() > 0 {
+            let frame = proto::Request {
+                jsonrpc: proto::JSONRPC_VERSION.to_owned(), id: None,
+                method: proto::method::ROBOT_STATE.to_owned(),
+                params: Some(serde_json::json!({
+                    "bringup": "Waiting", "t_ns": proto::clock::monotonic_ns(),
+                    "missing_ids": missing_ids, "group_error": group_error,
+                    "joints": readings.map(|r| r.map(|v| v.0)), "joint_feedback_valid": responding,
+                    "velocities": readings.map(|r| r.filter(|_| publish_measurements).map(|v| v.1)),
+                    "currents_ma": readings.map(|r| r.filter(|_| publish_measurements).map(|v| v.2)),
+                    "imu": imu,
+                })),
+            };
+            let _ = state.state_tx.send(StateFrame::Waiting(Arc::new(frame)));
+        }
     }
+    None
+}
 
+#[cfg(not(target_os = "linux"))]
+async fn open_bus_waiting(_bus: &params::Bus, state: &RobotState, _publish_measurements: bool) -> Option<(BusIo, [f64; NUM_JOINTS])> {
+    state.startup_bus_failures.store(1, Ordering::Relaxed);
     None
 }
 
@@ -1418,6 +1482,7 @@ async fn open_bus_waiting(bus: &params::Bus, state: &RobotState) -> Option<BusIo
 fn open_bus(
     bus: &params::Bus,
     board: robotd_params::board::Board,
+    mouth_backend: robotd_params::MouthBackend,
     attempt: u32,
     missing: &mut Vec<u8>,
     adopted: &mut Option<u8>,
@@ -1426,7 +1491,7 @@ fn open_bus(
     let loud = attempt == 0 || attempt.is_multiple_of(STARTUP_READ_LOG_EVERY);
     let port = bus.port.as_str();
 
-    let mut io = match BusIo::open(port, bus.fast_sync_read) {
+    let mut io = match BusIo::open_with_mouth(port, bus.fast_sync_read, mouth_backend == robotd_params::MouthBackend::Dxl) {
         Ok(io) => io,
         Err(e) => {
             if loud {
@@ -1435,16 +1500,21 @@ fn open_bus(
             return None;
         }
     };
-    // OpenChicken uses its pinned I2C body calibration, independent of DXL board mounts.
     let _ = board;
+    verify_bus(&mut io, bus, attempt, missing, adopted).then_some(io)
+}
+
+#[cfg(target_os = "linux")]
+fn verify_bus(io: &mut BusIo, bus: &params::Bus, attempt: u32, missing: &mut Vec<u8>, adopted: &mut Option<u8>) -> bool {
+    let loud = attempt == 0 || attempt.is_multiple_of(STARTUP_READ_LOG_EVERY);
     // Under the same `loud` rule as everything else here — a board waiting on servo power
     // retries this forever. Worth saying at all because the whole tick budget hangs off it,
     // and "turned off in robotd.toml" is otherwise indistinguishable from "this board is slow".
     if !bus.fast_sync_read && loud {
         tracing::warn!("bus.fast_sync_read is off; every sync read is a plain one");
     }
-    if !adopt_missing_servo(&mut io, loud, missing, adopted) {
-        return None;
+    if !adopt_missing_servo(io, loud, missing, adopted) {
+        return false;
     }
     match io.check_registers() {
         // Gated too: a board waiting on its IMU board gets this far every attempt.
@@ -1459,10 +1529,10 @@ fn open_bus(
                     "motor register check failed; waiting, is servo power on?"
                 );
             }
-            return None;
+            return false;
         }
     }
-    Some(io)
+    true
 }
 
 /// Does the IMU board answer, now that every servo has?
@@ -1577,6 +1647,7 @@ fn adopt_missing_servo(
 fn open_bus(
     _bus: &params::Bus,
     _board: robotd_params::board::Board,
+    _mouth_backend: robotd_params::MouthBackend,
     _attempt: u32,
     _missing: &mut Vec<u8>,
     _adopted: &mut Option<u8>,
@@ -2070,6 +2141,25 @@ async fn control_loop<T: RobotIo>(
     period: Duration,
     poweroff: PowerOff,
 ) {
+    let startup_state = Arc::clone(&state);
+    let start = async move |config| {
+        let mut safety = Safety::new(io, config);
+        let pose = adopt_startup_pose(&mut safety, &startup_state, period).await?;
+        Some((safety, pose))
+    };
+    control_loop_from(start, state, intents, params, params_path, period, poweroff).await;
+}
+
+async fn control_loop_from<T: RobotIo>(
+    start: impl AsyncFnOnce(SafetyConfig) -> Option<(Safety<T>, [f64; NUM_JOINTS])>,
+    state: Arc<RobotState>,
+    intents: Arc<Intents>,
+    params: Params,
+    // Where `[policy]` is re-read from on a reload, so adding a skill needs no restart.
+    params_path: PathBuf,
+    period: Duration,
+    poweroff: PowerOff,
+) {
     // Owned rather than borrowed from `params`, because neither the mode nor the slots stay
     // what the file said: `robot.setMode` replaces the mode, `robot.loadPolicy` replaces one
     // slot, and the line below drops any override this board cannot actually load.
@@ -2090,20 +2180,13 @@ async fn control_loop<T: RobotIo>(
         &policy_cfg,
         &slot_errors,
     )));
-    let mut safety = Safety::new(
-        io,
-        SafetyConfig {
-            fall_gravity_z: params.safety.fall_gravity_z,
-            fall_debounce: Duration::from_millis(params.safety.fall_debounce_ms),
-            deadman: Duration::from_millis(params.safety.deadman_ms),
-            gain_running: policy_cfg.gain,
-            gain_limp: params.safety.gain_limp,
-        },
-    );
-
-    let Some(mut hold) = adopt_startup_pose(&mut safety, &state, period).await else {
-        return;
-    };
+    let Some((mut safety, mut hold)) = start(SafetyConfig {
+        fall_gravity_z: params.safety.fall_gravity_z,
+        fall_debounce: Duration::from_millis(params.safety.fall_debounce_ms),
+        deadman: Duration::from_millis(params.safety.deadman_ms),
+        gain_running: policy_cfg.gain,
+        gain_limp: params.safety.gain_limp,
+    }).await else { return };
 
     // A robot powered on sitting comes up the same way as one whose torque was cut: the first
     // Start ramps it slowly to the home pose and holds, the second hands it to the policy. It
@@ -2247,7 +2330,7 @@ async fn control_loop<T: RobotIo>(
     let mut voice = params
         .audio
         .enabled
-        .then(|| sound::Sound::new(params.audio.bank.clone(), audio.playback.clone()));
+        .then(|| sound::Sound::new(params.audio.bank.clone(), audio.playback.clone()).with_mouth(Arc::clone(&intents.mouth)));
     let pet: Option<pet_detect::worker::PetHandle> = if params.audio.enabled
         && params.audio.pet_detect_resolved(params.policy.mode)
         && let Some(model) = params.audio.pet_model_resolved()
@@ -2339,7 +2422,7 @@ async fn control_loop<T: RobotIo>(
     if let Some(voice) = voice.as_mut()
         && params.audio.greet
     {
-        voice.play("greet", false);
+        voice.boot_greet();
     }
 
     // When the joints in `sensors` were actually read, `CLOCK_MONOTONIC` ns — the clock
@@ -2587,6 +2670,7 @@ async fn control_loop<T: RobotIo>(
                 intents.wheee_hold()
             };
             voice.theremin_settle();
+            voice.crow(!powered_off && intents.crow_held());
             voice.wheee(hold);
             for tag in intents.take_sounds() {
                 voice.play(tag.as_str(), false);
@@ -2875,6 +2959,7 @@ async fn control_loop<T: RobotIo>(
             }
         }
         if shutdown {
+            intents.mouth.shutdown();
             shutdown_power_off = true;
             let can_sit = snapshot.enabled
                 && bringup == Bringup::Ready
@@ -3656,7 +3741,7 @@ async fn control_loop<T: RobotIo>(
                     // sitting — which is how anyone will first try this — has to be able to
                     // open its beak: gating on `driving` made the visible half of the whole
                     // gesture silently absent on a sitting robot.
-                    if snapshot.enabled && bringup == Bringup::Ready {
+                    if params.mouth.backend == robotd_params::MouthBackend::Dxl && snapshot.enabled && bringup == Bringup::Ready {
                         targets[openchicken_control::model::MOUTH_INDEX] =
                             openchicken_control::model::mouth_target(note.mouth);
                     }
@@ -3756,7 +3841,7 @@ async fn control_loop<T: RobotIo>(
                 for (offset, target) in chorale_head.iter_mut().zip(head_target) {
                     *offset += (target - *offset) * alpha;
                 }
-                if snapshot.enabled && bringup == Bringup::Ready {
+                if params.mouth.backend == robotd_params::MouthBackend::Dxl && snapshot.enabled && bringup == Bringup::Ready {
                     targets[openchicken_control::model::MOUTH_INDEX] =
                         openchicken_control::model::mouth_target(chorale_mouth);
                 }
@@ -3784,7 +3869,7 @@ async fn control_loop<T: RobotIo>(
         // a restart cannot snap a mouth.
         // An idle yawn opens it further than a client asked, never less: the yawn only runs
         // while nothing asks the robot to move, and a client holding the beak open keeps it so.
-        if driving && theremin_state.is_none() && chorale_state.is_none() {
+        if params.mouth.backend == robotd_params::MouthBackend::Dxl && driving && theremin_state.is_none() && chorale_state.is_none() {
             targets[openchicken_control::model::MOUTH_INDEX] =
                 openchicken_control::model::mouth_target(snapshot.mouth.max(idle.mouth));
         }
@@ -3825,7 +3910,8 @@ async fn control_loop<T: RobotIo>(
         if state.state_tx.receiver_count() > 0
             && let Some(sensors) = sensors.as_ref()
         {
-            let _ = state.state_tx.send(proto::RobotState {
+            let _ = state.state_tx.send(StateFrame::Running(proto::RobotState {
+                mouth_output: intents.mouth.state.load_full().map(|s| (*s).clone()),
                 enabled: snapshot.enabled,
                 bringup: match bringup { Bringup::Limp => "Limp", Bringup::Homing { .. } => "Homing", Bringup::Ready => "Ready" }.into(),
                 submitted: submitted.map(|values| values.to_vec()),
@@ -3888,7 +3974,7 @@ async fn control_loop<T: RobotIo>(
                     &sensors.positions,
                 ))),
                 skeleton: mapping::skeleton_at(&sensors.positions),
-            });
+            }));
         }
 
         let ticks = state.ticks.fetch_add(1, Ordering::Relaxed) + 1;
@@ -4320,12 +4406,13 @@ async fn handle(
 
     // `None` until the client subscribes. Once set, the connection is both a request
     // channel and a state stream, so the loop below waits on whichever speaks first.
-    let mut states: Option<tokio::sync::broadcast::Receiver<proto::RobotState>> = None;
+    let mut states: Option<tokio::sync::broadcast::Receiver<StateFrame>> = None;
     // What to advertise, once `btd` has subscribed. A second stream on the same connection, which
     // is why the read loop selects over a pair of options rather than one receiver.
     let mut beacons: Option<tokio::sync::broadcast::Receiver<proto::ChoraleAdvertise>> = None;
     let mut decimate = Duration::ZERO;
     let mut last_sent: Option<Instant> = None;
+    let mut startup_feedback = false;
 
     loop {
         // Three things can happen: a request arrives, a state frame is due for a subscriber, or a
@@ -4391,9 +4478,16 @@ async fn handle(
                                     .map(|at| at.elapsed() >= decimate)
                                     .unwrap_or(true);
                                 if due {
+                                    match state {
+                                        StateFrame::Running(frame) => {
+                                            write_line(&mut write_half, &proto::Request::notify_state(&frame)).await?;
+                                        }
+                                        StateFrame::Waiting(frame) if startup_feedback => {
+                                            write_line(&mut write_half, frame.as_ref()).await?;
+                                        }
+                                        StateFrame::Waiting(_) => continue,
+                                    }
                                     last_sent = Some(Instant::now());
-                                    write_line(&mut write_half, &proto::Request::notify_state(&state))
-                                        .await?;
                                 }
                             }
                             // Lagged: the client fell behind and lost frames. That is the
@@ -4467,6 +4561,7 @@ async fn handle(
                 .map(|hz| Duration::from_secs_f64(1.0 / hz as f64))
                 .unwrap_or(Duration::ZERO);
             // Subscribing again replaces the rate rather than opening a second stream.
+            startup_feedback = params.startup_feedback;
             states = Some(state.state_tx.subscribe());
             last_sent = None;
         }
@@ -5100,9 +5195,19 @@ fn dispatch(
         proto::Call::RobotMove(_)
         | proto::Call::RobotHead(_)
         | proto::Call::RobotPose(_)
-        | proto::Call::RobotMouth(_) => {
+        => {
             apply_intent(state, intents, call);
             proto::Response::ok(Some(id), &proto::IntentResult::accepted())
+        }
+
+        proto::Call::RobotMouth(p) => {
+            let result = if !p.open.is_finite() || !(0.0..=1.0).contains(&p.open) {
+                proto::IntentResult::refused("mouth opening must be finite and within 0..1")
+            } else {
+                intents.set_mouth(p.open);
+                proto::IntentResult::accepted()
+            };
+            proto::Response::ok(Some(id), &result)
         }
 
         // Gaze as a point: the IK runs here, against the same MJCF the policies train on,
@@ -5473,6 +5578,9 @@ fn dispatch(
             // in the client, because a client-side belief drifts (relax, shutdown, either
             // side restarting) and a stale one turns Start into a no-op every other press.
             let on = if p.toggle { !intents.enabled() } else { p.on };
+            if on && state.waiting_for_feedback.load(Ordering::Acquire) {
+                return proto::Response::ok(Some(id), &proto::IntentResult::refused("waiting for startup feedback"));
+            }
             // Never refused for being down. Start on a robot lying on the floor is exactly
             // how someone asks it to stand back up, and it brings the robot up and hands it
             // to the standing policy like any other enable.
@@ -5503,6 +5611,9 @@ fn dispatch(
         // Both only *ask*. The control loop owns the only `RobotIo` handle, so nothing here touches
         // the bus — which is also why `robotd init` needs the daemon stopped and these do not.
         proto::Call::RobotInit => {
+            if state.waiting_for_feedback.load(Ordering::Acquire) {
+                return proto::Response::ok(Some(id), &proto::IntentResult::refused("waiting for startup feedback"));
+            }
             // Never refused for gravity: init works whatever the robot is lying on, which
             // is the prototype's behaviour and what a bench actually needs.
             let result = {
@@ -6182,6 +6293,17 @@ mod tests {
         );
         let intents = Arc::new(Intents::new());
         let id = || proto::Id::Number(1);
+        s.waiting_for_feedback.store(true, Ordering::Release);
+        for call in [
+            proto::Call::RobotInit,
+            proto::Call::RobotEnable(proto::EnableParams { on: true, toggle: false }),
+        ] {
+            let result: proto::IntentResult = dispatch(&s, &intents, id(), &call).result_as().unwrap();
+            assert!(!result.accepted);
+        }
+        assert!(!intents.enabled());
+        assert!(intents.take_power_request().is_none());
+        s.waiting_for_feedback.store(false, Ordering::Release);
         s.fallen.store(true, Ordering::Relaxed);
 
         let enabled: proto::IntentResult = dispatch(
@@ -7215,7 +7337,7 @@ mod tests {
             &s,
             &Intents::new(),
             proto::Id::Number(1),
-            &proto::Call::RobotSubscribe(proto::SubscribeParams { hz: Some(10) }),
+            &proto::Call::RobotSubscribe(proto::SubscribeParams { hz: Some(10), ..Default::default() }),
         )
         .result_as()
         .expect("robot.subscribe must deserialize as SubscribeResult");
@@ -7556,6 +7678,7 @@ mod tests {
             .await
             .expect("a frame within five seconds")
             .expect("the stream stayed open");
+        let StateFrame::Running(frame) = frame else { panic!("expected a running tick") };
 
         s.shutdown.store(true, Ordering::Relaxed);
         handle.await.unwrap();
@@ -7625,6 +7748,7 @@ mod tests {
             .await
             .expect("a frame within five seconds")
             .expect("the stream stayed open");
+        let StateFrame::Running(frame) = frame else { panic!("expected a running tick") };
 
         s.shutdown.store(true, Ordering::Relaxed);
         handle.await.unwrap();
@@ -7724,6 +7848,7 @@ mod tests {
             .await
             .expect("a frame within five seconds")
             .expect("the stream stayed open");
+        let StateFrame::Running(frame) = frame else { panic!("expected a running tick") };
 
         s.shutdown.store(true, Ordering::Relaxed);
         handle.await.unwrap();
@@ -8128,7 +8253,7 @@ mod tests {
             ..Default::default()
         };
         let handle =
-            tokio::spawn(async move { open_bus_waiting(&nowhere, &waiter_state).await.is_none() });
+            tokio::spawn(async move { open_bus_waiting(&nowhere, &waiter_state, true).await.is_none() });
 
         // Bounded, so a regression fails rather than hanging CI.
         for _ in 0..10_000 {

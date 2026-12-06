@@ -1,11 +1,8 @@
 //! The quack and the wheee, from this laptop's speakers as well as from the openchicken.
 //!
-//! `udp-pad` reads the triggers the way the robot's mapping does — RT quacks on crossing
-//! [`pad_map::SOUND_THRESHOLD`], LT rides the wheee while past it — and plays them here by
-//! `robotd`'s rules (`robotd/src/sound.rs`): a quack cuts the one still playing, a quack during
-//! a ride is dropped, and the ride is its start, then its loop for as long as the trigger is
-//! down, cut when it is let go. Nothing is sent for it: the openchicken hears the triggers in the pad
-//! state it is already sent.
+//! `udp-pad` shares the robot's trigger mapping: RT holds the continuous rooster voice,
+//! LT holds the original wheee. RT wins while both are held. Releasing RT plays its tail;
+//! releasing LT cuts its ride. The pad state already carries the triggers to the robot.
 //!
 //! **The laptop has a voice of its own**, not the openchicken's. A openchicken's voice is seeded from its SoC
 //! serial, which nothing reaches from here; a laptop's is a random seed drawn on the first run
@@ -40,6 +37,7 @@ pub struct Cues {
     pub quack: bool,
     /// `Some(true)` while LT is down, `Some(false)` once on its release.
     pub wheee: Option<bool>,
+    pub crow: Option<bool>,
 }
 
 /// The triggers' edges, read as `pad_map::Mapper` reads them on the robot.
@@ -52,7 +50,8 @@ pub struct Triggers {
 impl Triggers {
     pub fn read(&mut self, lt: f64, rt: f64) -> Cues {
         let cues = Cues {
-            quack: self.rt < SOUND_THRESHOLD && rt >= SOUND_THRESHOLD,
+            quack: false,
+            crow: if rt >= SOUND_THRESHOLD { Some(true) } else if self.rt >= SOUND_THRESHOLD { Some(false) } else { None },
             wheee: if lt >= SOUND_THRESHOLD {
                 Some(true)
             } else if self.lt >= SOUND_THRESHOLD {
@@ -80,7 +79,7 @@ impl Bank {
         let fit = |b: Vec<f32>| resample(&b, sounds::SR, rate);
         Self {
             quacks: (0..sounds::variant_count("chirp"))
-                .map(|v| fit(sounds::voices::chirp(&p, v)))
+                .map(|v| fit(sounds::render("chirp", &p, v).expect("bundled rooster recording")))
                 .collect(),
             rides: (0..sounds::variant_count("wheee"))
                 .map(|v| {
@@ -130,6 +129,9 @@ struct Play {
 /// What plays, sample by sample: the sound now, and the one it cut fading out under it.
 pub struct Mixer {
     bank: Option<Arc<Bank>>,
+    crow: Option<sounds::crow::Crow>,
+    crow_released: bool,
+    rate: u32,
     now: Option<Play>,
     cut: Option<Play>,
     fade: usize,
@@ -147,6 +149,9 @@ impl Mixer {
     pub fn new(rate: u32) -> Self {
         Self {
             bank: None,
+            crow: None,
+            crow_released: false,
+            rate,
             now: None,
             cut: None,
             fade: (FADE.as_secs_f64() * f64::from(rate)).max(1.0) as usize,
@@ -165,6 +170,20 @@ impl Mixer {
         let Some(bank) = self.bank.clone() else {
             return;
         };
+        match cues.crow {
+            Some(true) if self.crow.is_none() || self.crow_released => {
+                self.now = None;
+                self.cut = None;
+                self.crow = Some(sounds::crow::Crow::new(self.rate, 134));
+                self.crow_released = false;
+            }
+            Some(false) => {
+                if let Some(crow) = self.crow.as_mut() { crow.release(); }
+                self.crow_released = true;
+            }
+            _ => {}
+        }
+        if self.crow.is_some() { return; }
         let riding =
             matches!(self.now, Some(p) if matches!(p.clip, Clip::Start(_) | Clip::Loop(_)));
         match cues.wheee {
@@ -211,6 +230,12 @@ impl Mixer {
 
     /// Mono samples, for an output to copy to its channels.
     pub fn fill(&mut self, out: &mut [f32]) {
+        if let Some(crow) = self.crow.as_mut() {
+            crow.block(out);
+            for sample in out { *sample *= GAIN; }
+            if crow.finished() { self.crow = None; }
+            return;
+        }
         let Some(bank) = self.bank.clone() else {
             out.fill(0.0);
             return;
@@ -348,13 +373,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rt_quacks_on_its_rising_edge_only() {
+    fn rt_uses_the_same_rooster_recording_as_the_robot() {
+        let bank = Bank::render(100, sounds::SR);
+        let expected = sounds::render("chirp", &sounds::Personality::from_seed(100), 0).unwrap();
+        assert_eq!(bank.quacks.len(), sounds::variant_count("chirp") as usize);
+        for quack in bank.quacks {
+            assert_eq!(quack, expected);
+        }
+    }
+
+    #[test]
+    fn rt_holds_crow_and_releases_once() {
         let mut t = Triggers::default();
-        assert!(!t.read(0.0, 0.2).quack);
-        assert!(t.read(0.0, 0.5).quack, "crossing");
-        assert!(!t.read(0.0, 1.0).quack, "held");
-        assert!(!t.read(0.0, 0.1).quack, "released");
-        assert!(t.read(0.0, 0.3).quack, "again, at the threshold");
+        assert_eq!(t.read(0.0, 0.2).crow, None);
+        assert_eq!(t.read(0.0, 0.5).crow, Some(true));
+        assert_eq!(t.read(0.0, 1.0).crow, Some(true));
+        assert_eq!(t.read(0.0, 0.1).crow, Some(false));
+        assert_eq!(t.read(0.0, 0.1).crow, None);
+        assert_eq!(t.read(0.0, 0.3).crow, Some(true));
     }
 
     #[test]
@@ -382,14 +418,17 @@ mod tests {
 
     const QUACK: Cues = Cues {
         quack: true,
+        crow: None,
         wheee: None,
     };
     const HOLD: Cues = Cues {
         quack: false,
+        crow: None,
         wheee: Some(true),
     };
     const RELEASE: Cues = Cues {
         quack: false,
+        crow: None,
         wheee: Some(false),
     };
 
@@ -425,6 +464,7 @@ mod tests {
         m.cue(HOLD);
         m.cue(Cues {
             quack: true,
+            crow: None,
             wheee: Some(true),
         });
         let mut out = [0.0; 30];

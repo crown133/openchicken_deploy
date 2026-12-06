@@ -59,6 +59,11 @@ pub trait Pads: Send + Sync {
     /// result or an `INTERNAL_ERROR`.
     async fn pair(&self, mac: Option<&str>, timeout: Duration) -> PadResult<proto::PadPairResult>;
 
+    /// Explicit compatibility path; ordinary pairing remains unchanged.
+    async fn pair_betop(&self, _mac: &str, _timeout: Duration) -> PadResult<proto::PadPairResult> {
+        Err("BETOP compatibility is unavailable on this backend".into())
+    }
+
     /// Drop the bond, so this pad stops reconnecting.
     async fn forget(&self, mac: &str) -> PadResult<proto::PadForgetResult>;
 }
@@ -232,6 +237,7 @@ impl FakePads {
 /// A pad in pairing mode: seen, not bonded.
 pub fn unpaired(mac: &str, name: &str) -> proto::Pad {
     proto::Pad {
+        input_ready: None,
         mac: mac.to_owned(),
         name: name.to_owned(),
         paired: false,
@@ -243,6 +249,7 @@ pub fn unpaired(mac: &str, name: &str) -> proto::Pad {
 /// A pad this robot already has, in range and connected.
 pub fn bonded(mac: &str, name: &str) -> proto::Pad {
     proto::Pad {
+        input_ready: None,
         mac: mac.to_owned(),
         name: name.to_owned(),
         paired: true,

@@ -100,7 +100,7 @@ pub struct PadFrame {
     pub has_imu: bool,
 }
 
-/// How far a trigger goes down before it sounds: RT quacks on crossing it, LT rides the wheee
+/// How far a trigger goes down before it sounds: RT holds the crow past it, LT rides the wheee
 /// while past it. The prototype's threshold, and `openchickenctl udp-pad`'s, which plays the same cues
 /// on the laptop it reads the pad from.
 pub const SOUND_THRESHOLD: f64 = 0.3;
@@ -382,7 +382,7 @@ impl Mapper {
         }
 
         // Either trigger opens the mouth; the max wins, as in the prototype — where RT
-        // also chirps and LT rides the wheee, which they now do here too.
+        // holds the crow and LT rides the wheee.
         let rt = pad.rt;
         let lt = pad.lt;
         let mouth = rt.max(lt);
@@ -390,15 +390,11 @@ impl Mapper {
             open: mouth,
         })));
 
-        // Chirp on the right trigger's rising edge; the robot cuts off a still-playing
-        // sound, so rapid pulses quack rapidly. The wheee rides the left trigger: start on
-        // press, then a hold notification per tick — the robot treats the hold as a level
-        // that decays, so a padd that dies mid-ride leaves a ride that lands. Release cuts
-        // it instantly, as the prototype does.
-        if self.prev_rt < SOUND_THRESHOLD && rt >= SOUND_THRESHOLD {
+        // RT continuously renews the crow, using the same hold timeout as LT's wheee.
+        if rt >= SOUND_THRESHOLD || self.prev_rt >= SOUND_THRESHOLD {
             out.push(Out::Notify(proto::Call::RobotSound(proto::SoundParams {
                 tag: proto::SoundTag::Chirp,
-                hold: None,
+                hold: Some(rt >= SOUND_THRESHOLD),
             })));
         }
         if lt >= SOUND_THRESHOLD {
@@ -576,6 +572,32 @@ mod tests {
     }
 
     #[test]
+    fn rt_renews_crow_and_releases_once_for_native_and_network_pads() {
+        let mut mapper = Mapper::new();
+        let (mut out, mut frame) = (Vec::new(), Vec::new());
+        for (rt, expected) in [(0.29, None), (0.3, Some(true)), (1.0, Some(true)), (0.0, Some(false)), (0.0, None), (0.5, Some(true))] {
+            mapper.tick(
+                &PadFrame {
+                    rt,
+                    ..Default::default()
+                },
+                &cfg(),
+                Instant::now(),
+                &mut out,
+                &mut frame,
+            );
+            let chirps: Vec<_> = out
+                .iter()
+                .filter_map(|call| match call {
+                    Out::Notify(proto::Call::RobotSound(proto::SoundParams { tag: proto::SoundTag::Chirp, hold })) => Some(*hold),
+                    _ => None,
+                }).collect();
+            assert_eq!(chirps, expected.map(|value| vec![Some(value)]).unwrap_or_default());
+            assert!(!out.iter().any(|call| matches!(call, Out::Request(_))));
+        }
+    }
+
+    #[test]
     fn lb_chords_run_once_without_switching_modes_or_repeating_rolls() {
         for (button, name) in [
             (Buttons::A, "sit_toggle"),
@@ -583,6 +605,7 @@ mod tests {
             (Buttons::LEFT, "kick_left"),
             (Buttons::RIGHT, "kick_right"),
             (Buttons::UP, "roulade"),
+            (Buttons::Y, "beautiful_chicken"),
         ] {
             let mut m = Mapper::new();
             let (mut out, mut frame) = (Vec::new(), Vec::new());
@@ -593,7 +616,9 @@ mod tests {
                 left_y: 1.0,
                 ..Default::default()
             };
-            m.tick(&pad, &cfg(), t, &mut out, &mut frame);
+            let mut config = cfg();
+            config.bindings.lb_y = "beautiful_chicken".into();
+            m.tick(&pad, &config, t, &mut out, &mut frame);
             assert_eq!(m.mode, Mode::Drive);
             assert_eq!(
                 out,
@@ -603,10 +628,10 @@ mod tests {
             );
             assert_eq!(frame, vec![proto::Call::RobotMove(Default::default())]);
             pad.pressed = Buttons::NONE;
-            m.tick(&pad, &cfg(), t, &mut out, &mut frame);
+            m.tick(&pad, &config, t, &mut out, &mut frame);
             assert!(out.is_empty(), "a held roll must not chain");
             pad.held = button;
-            m.tick(&pad, &cfg(), t, &mut out, &mut frame);
+            m.tick(&pad, &config, t, &mut out, &mut frame);
             assert_eq!(m.mode, Mode::Drive, "releasing LB must not select a mode");
         }
     }

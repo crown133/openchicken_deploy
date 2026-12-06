@@ -113,7 +113,7 @@ mod tests {
 
     fn pad(mac: &str, connected: bool) -> proto::Pad {
         proto::Pad {
-            mac: mac.into(),
+            input_ready: None,            mac: mac.into(),
             name: "Xbox Wireless Controller".into(),
             paired: true,
             trusted: true,

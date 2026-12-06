@@ -292,6 +292,7 @@ impl Robot for Sockets {
 
     fn pair(&mut self, mac: &str) -> Result<proto::PadPairResult, String> {
         let params = proto::PadPairParams {
+            betop_classic: false,
             mac: Some(mac.to_owned()),
             timeout_seconds: None,
         };

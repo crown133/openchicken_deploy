@@ -101,7 +101,7 @@ async fn follow_state(socket: PathBuf, tx: watch::Sender<Snapshot>) {
 async fn subscribe(socket: &Path, tx: &watch::Sender<Snapshot>) -> std::io::Result<()> {
     let stream = UnixStream::connect(socket).await?;
     let mut stream = BufReader::new(stream);
-    let call = proto::Call::RobotSubscribe(proto::SubscribeParams { hz: Some(STATE_HZ) });
+    let call = proto::Call::RobotSubscribe(proto::SubscribeParams { hz: Some(STATE_HZ), ..Default::default() });
     let mut line = serde_json::to_vec(&proto::Request::call(proto::Id::Number(1), &call))?;
     line.push(b'\n');
     stream.get_mut().write_all(&line).await?;

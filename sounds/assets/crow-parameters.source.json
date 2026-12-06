@@ -1,0 +1,8 @@
+{
+  "source_path": "/home/cyz/openchicken/artifacts/chicken-crow-reference-synth-20261104/voice-parameters.npz",
+  "source_sha256": "a450133190048c7869953a22a3006d333e7d7b861c3fa68906d869080c7af972",
+  "reference_wav_sha256": "fa70341e15d5beedda9057242aefe0b51a9c0b8ba4c425d21b41a6567bb79c8a",
+  "asset_sha256": "0c3b1333588dc7a452af85aa3014b7e8d2d5ea0c3f13ee348515ee11baa83817",
+  "format": "600 x 18 float32 little endian, 200 Hz; frequencies[8], amplitudes[8], RMS, periodicity",
+  "source": "User-provided rooster recording, analyzed for the approved continuous crow preview; license not asserted"
+}

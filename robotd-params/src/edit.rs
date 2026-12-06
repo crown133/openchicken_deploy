@@ -742,7 +742,11 @@ mod tests {
         let m = model("");
         for row in m.rows() {
             assert!(!row.overridden(), "{}", row.entry.key);
-            assert!(!row.effective().is_empty(), "{}", row.entry.key);
+            if row.entry.key == "pad.lb_y" {
+                assert!(row.effective().is_empty(), "LB+Y starts unbound");
+            } else {
+                assert!(!row.effective().is_empty(), "{}", row.entry.key);
+            }
         }
         // Spot-check values against the daemon's documented defaults.
         let rows = m.rows();
@@ -1192,6 +1196,7 @@ mod tests {
                 "pickup",
                 "theremin",
                 "head_imu",
+                "mouth",
                 "audio",
                 "media",
                 // Last, and the editor shows sections in this order: the pad is what a robot's

@@ -1,0 +1,8 @@
+{
+  "profile_id": "openchicken1",
+  "host": "openchicken1",
+  "port": 22,
+  "ssh_user": "root",
+  "deploy_root": "/home/openchicken1/openchicken_deploy",
+  "robot_socket": "/run/robotd/robotd.sock"
+}

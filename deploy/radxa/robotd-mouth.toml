@@ -1,0 +1,4 @@
+# BEGIN OpenChicken managed PWM mouth
+[mouth]
+backend = "pwm"
+# END OpenChicken managed PWM mouth

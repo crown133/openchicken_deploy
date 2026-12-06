@@ -18,7 +18,7 @@
 //! the D-pad picks what the sticks mean, and the two small buttons in the middle are holds —
 //! nothing that cuts torque or powers the robot off fires on a brush of the thumb.
 //!
-//! Skill chords are `[pad]` in `robotd.toml`, using lb_a/lb_down/lb_left/lb_right/lb_up.
+//! Skill chords are `[pad]` in `robotd.toml`, using lb_a/lb_down/lb_left/lb_right/lb_up/lb_y.
 //! LB consumes skill input, so it never also selects a stick mode. LB+B always relaxes.
 //!
 //! ```text
@@ -28,7 +28,7 @@
 //! LB+D-pad right  right kick
 //! LB+D-pad up     one forward roll (never repeated while held)
 //! LB+B            stop and relax immediately
-//! RT / LT         mouth (maximum of both) · RT chirps · LT holds wheee
+//! RT / LT         mouth (maximum of both) · RT holds crow · LT holds wheee
 //! D-pad up        head mode
 //! D-pad right     head + move
 //! D-pad left      move
@@ -97,7 +97,7 @@ use std::time::{Duration, Instant};
 
 use clap::Parser;
 use openchicken_ipc_proto as proto;
-use gilrs::{Axis, Button, Gilrs};
+use gilrs::{Axis, Button, GilrsBuilder};
 use pad_map::{
     BINDINGS_POLL, Buttons, Config, Continuous, Mapper, Out, Overrides, PadFrame, PadLoss,
     PadLossAction,
@@ -105,6 +105,7 @@ use pad_map::{
 
 #[cfg(target_os = "linux")]
 mod tap;
+
 
 /// The raw tap, on a platform with no evdev to read.
 ///
@@ -249,7 +250,7 @@ fn main() -> std::process::ExitCode {
     // exactly that question across all five.
     openchicken_ipc_proto::log_startup_identity!("padd");
 
-    let mut gilrs = match Gilrs::new() {
+    let mut gilrs = match GilrsBuilder::new().add_mappings(BETOP_XBOX_MAPPING).build() {
         Ok(gilrs) => gilrs,
         Err(e) => {
             tracing::error!(error = %e, "no gamepad subsystem");
@@ -280,6 +281,7 @@ fn main() -> std::process::ExitCode {
     };
 
     let mut next_id = 1u64;
+
 
     // Which robot is this? A roller openchicken wants the roller stick shaping. Asked at startup and then
     // again with the config check below, so a `robot.setMode` from anywhere — the pad no longer
@@ -479,7 +481,11 @@ fn main() -> std::process::ExitCode {
             right_x: pad.value(Axis::RightStickX) as f64,
             right_y: pad.value(Axis::RightStickY) as f64,
             lt: trigger(Button::LeftTrigger2),
-            rt: trigger(Button::RightTrigger2),
+            rt: right_trigger(
+                uses_betop_fallback(pad.uuid(), pad.mapping_source()),
+                pad.button_data(Button::RightTrigger2).map(|d| d.value()),
+                pad.axis_data(Axis::RightZ).map(|d| d.value()),
+            ),
             held,
             pressed,
             released,
@@ -489,6 +495,7 @@ fn main() -> std::process::ExitCode {
 
         // The mapping says what to send; this sends it, in its order. A failed write ends the
         // process as it always has, and systemd brings back a `padd` with a fresh connection.
+
         mapper.tick(&frame_in, &config, tick, &mut out, &mut frame);
         for o in out.drain(..) {
             let (call, result) = match &o {
@@ -519,6 +526,48 @@ fn main() -> std::process::ExitCode {
         if let Some(remaining) = period.checked_sub(tick.elapsed()) {
             std::thread::sleep(remaining);
         }
+    }
+}
+
+// Xbox One (045e:02e0) Linux layout from gilrs' bundled SDL_GameControllerDB,
+// registered for this controller's 0001 revision only. Keep the included database
+// enabled so other Xbox identities retain their existing mappings.
+const BETOP_XBOX_MAPPING: &str = "050000005e040000e002000001000000,BETOP Xbox Classic,a:b0,b:b1,back:b6,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,guide:b10,leftshoulder:b4,leftstick:b8,lefttrigger:a2,leftx:a0,lefty:a1,rightshoulder:b5,rightstick:b9,righttrigger:a5,rightx:a3,righty:a4,start:b7,x:b2,y:b3,platform:Linux,";
+
+// This BETOP Xbox identity exposes ABS_RZ as RightZ in gilrs' fallback mapping.
+// Prefer a real trigger mapping. Absent axis state must remain released on connect.
+fn uses_betop_fallback(uuid: [u8; 16], source: gilrs::MappingSource) -> bool {
+    uuid == [5, 0, 0, 0, 0x5e, 4, 0, 0, 0xe0, 2, 0, 0, 1, 0, 0, 0]
+        && source == gilrs::MappingSource::Driver
+}
+
+fn right_trigger(betop_fallback: bool, mapped: Option<f32>, right_z: Option<f32>) -> f64 {
+    mapped.or_else(|| {
+        betop_fallback.then(|| right_z.map(|v| ((v + 1.0) * 0.5).clamp(0.0, 1.0))).flatten()
+    }).unwrap_or(0.0) as f64
+}
+
+#[cfg(test)]
+mod betop_trigger_tests {
+    use super::{right_trigger, uses_betop_fallback};
+
+    #[test]
+    fn gilrs_default_mapping_is_driver_not_none() {
+        let uuid = [5, 0, 0, 0, 0x5e, 4, 0, 0, 0xe0, 2, 0, 0, 1, 0, 0, 0];
+        assert!(uses_betop_fallback(uuid, gilrs::MappingSource::Driver));
+        assert!(!uses_betop_fallback(uuid, gilrs::MappingSource::None));
+        assert!(!uses_betop_fallback(uuid, gilrs::MappingSource::SdlMappings));
+        assert!(!uses_betop_fallback([0; 16], gilrs::MappingSource::Driver));
+    }
+
+    #[test]
+    fn fallback_is_scoped_and_does_not_press_on_connect() {
+        assert_eq!(right_trigger(false, None, Some(1.0)), 0.0);
+        assert_eq!(right_trigger(true, None, None), 0.0);
+        assert_eq!(right_trigger(true, None, Some(-1.0)), 0.0);
+        assert_eq!(right_trigger(true, None, Some(1.0)), 1.0);
+        assert_eq!(right_trigger(true, Some(0.0), Some(1.0)), 0.0);
+        assert_eq!(right_trigger(false, Some(0.75), None), 0.75);
     }
 }
 

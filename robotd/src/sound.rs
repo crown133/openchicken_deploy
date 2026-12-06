@@ -88,6 +88,8 @@ fn block_sigpipe() {
 /// one-shot, a trigger press and a power-off have to tell apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Ride {
+    Crow,
+    CrowLanding,
     /// No ride. The PCM is free for one-shots.
     Off,
     /// The writer thread is streaming start → loop into an open pipe.
@@ -172,12 +174,14 @@ impl Live {
 /// every play degrades to a debug line, so a robot without a generated bank (or a codec)
 /// walks fine and stays quiet.
 pub struct Sound {
+    mouth: Option<Arc<crate::mouth::Control>>,
     bank: PathBuf,
     device: String,
     child: Option<Child>,
     /// The wheee rider loops while this is true. Shared with the writer thread; clearing
     /// it *without* killing the child is what makes the end segment play.
     wheee_held: Arc<AtomicBool>,
+    crow_held: Arc<AtomicBool>,
     /// What the ride is doing. Not a bool: a plain sound must not flip it, and "landing"
     /// (the end segment is being written) has to be told apart from both "riding" and
     /// "off", or the trigger restarts a ride that is still finishing.
@@ -201,10 +205,12 @@ pub struct Sound {
 impl Sound {
     pub fn new(bank: PathBuf, device: String) -> Self {
         Self {
+            mouth: None,
             bank,
             device,
             child: None,
             wheee_held: Arc::new(AtomicBool::new(false)),
+            crow_held: Arc::new(AtomicBool::new(false)),
             ride: Ride::Off,
             played: 0,
             warned_missing: false,
@@ -212,6 +218,11 @@ impl Sound {
             singing: None,
             personality: None,
         }
+    }
+
+    pub fn with_mouth(mut self, mouth: Arc<crate::mouth::Control>) -> Self {
+        self.mouth = Some(mouth);
+        self
     }
 
     /// Random wav from the bank's `tag` directory — the prototype's nanos-based pick, which
@@ -237,6 +248,7 @@ impl Sound {
     /// Stop whatever is on the PCM, now. The ride's abrupt exit, and what every one-shot
     /// does to its predecessor.
     fn stop_child(&mut self) {
+        self.crow_held.store(false, Ordering::Relaxed);
         self.wheee_held.store(false, Ordering::Relaxed);
         // A theremin writer blocked in `write_all` on a pipe whose reader is about to die
         // needs telling as well: clearing this is what gets it out of its loop, and the
@@ -281,7 +293,15 @@ impl Sound {
 
     /// Play a voice-bank sound, cutting off any still-playing one. `blocking` waits for
     /// playback — used right before poweroff so the goodbye peck is heard.
+    pub fn boot_greet(&mut self) {
+        self.play_inner("greet", false, false);
+    }
+
     pub fn play(&mut self, tag: &str, blocking: bool) {
+        self.play_inner(tag, blocking, true);
+    }
+
+    fn play_inner(&mut self, tag: &str, blocking: bool, animate_mouth: bool) {
         // A ride owns the single-client PCM for as long as it lasts. Cutting it for a
         // 200 ms chirp would restart the wheee from its start segment on every press of the
         // other trigger — and holding both triggers is the expected way to use them, since
@@ -313,12 +333,21 @@ impl Sound {
             .stderr(Stdio::null())
             .spawn();
         if child.is_ok() {
-            self.played += 1;
+            self.playback_started(tag, animate_mouth);
         }
         match child {
             Ok(mut c) if blocking => wait_bounded(&mut c, BLOCKING_PLAY_MAX),
             Ok(c) => self.child = Some(c),
             Err(e) => tracing::debug!(error = %e, tag, "aplay failed"),
+        }
+    }
+
+    // The single entry for both boot greetings and explicit chicken calls. Missing banks,
+    // muted/skipped sounds and failed aplay spawns never reach this point.
+    fn playback_started(&mut self, tag: &str, animate_mouth: bool) {
+        self.played += 1;
+        if animate_mouth && matches!(tag, "chirp" | "greet") {
+            if let Some(mouth) = &self.mouth { mouth.crow(); }
         }
     }
 
@@ -679,10 +708,53 @@ impl Sound {
         personality
     }
 
+    /// RT's continuous crow shares the existing PCM owner and freshness semantics.
+    pub fn crow(&mut self, held: bool) {
+        if matches!(self.ride, Ride::Theremin | Ride::Singing) { return; }
+        if !held {
+            if self.ride == Ride::Crow {
+                self.crow_held.store(false, Ordering::Relaxed);
+                self.ride = Ride::CrowLanding;
+            }
+            if self.ride == Ride::CrowLanding { self.reap_landing(); }
+            return;
+        }
+        if self.ride == Ride::Crow { return; }
+        self.stop_child();
+        let Some(mut stdin) = self.open_synth_pcm() else { return; };
+        self.crow_held = Arc::new(AtomicBool::new(true));
+        let playing = self.crow_held.clone();
+        self.ride = Ride::Crow;
+        let spawned = std::thread::Builder::new().name("rooster".into()).spawn(move || {
+            use std::io::Write;
+            block_sigpipe();
+            let mut voice = sounds::crow::Crow::new(sounds::SR, 134);
+            let mut block = [0.0; SYNTH_BLOCK];
+            let mut bytes = Vec::with_capacity(SYNTH_BLOCK * 2);
+            let started = Instant::now();
+            let mut sent = 0usize;
+            loop {
+                if !playing.load(Ordering::Relaxed) { voice.release(); }
+                if voice.finished() { break; }
+                voice.block(&mut block);
+                bytes.clear();
+                for value in block { bytes.extend_from_slice(&((value * 32767.0) as i16).to_le_bytes()); }
+                let ahead = sent as f64 / sounds::SR as f64 - started.elapsed().as_secs_f64();
+                if ahead > SYNTH_LEAD_S {
+                    std::thread::sleep(Duration::from_secs_f64(ahead - SYNTH_LEAD_S));
+                }
+                if stdin.write_all(&bytes).is_err() { break; }
+                sent += block.len();
+            }
+        });
+        if spawned.is_err() { self.stop_child(); } else { self.played += 1; }
+    }
+
     /// The ride, level-driven: the loop calls this every tick with what the wheee hold
     /// currently says. The rising edge starts it; the two ways of stopping are different
     /// sounds, which is the whole point of [`WheeeHold`] carrying three states.
     pub fn wheee(&mut self, hold: WheeeHold) {
+        if matches!(self.ride, Ride::Crow | Ride::CrowLanding) { return; }
         // The theremin is played *with* the trigger held in practice (the same hand is on
         // the pad), and a ride restarting under a theremin would be an instrument that
         // stops whenever the player touches anything. The instrument keeps the PCM until
@@ -882,6 +954,24 @@ fn read_wav_pcm(path: &Path) -> Option<(u32, Vec<u8>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn greet_and_chirp_share_one_mouth_action_other_sounds_do_not() {
+        let mouth = Arc::new(crate::mouth::Control::new());
+        let mut sound = Sound::new(PathBuf::from("/nonexistent/bank"), "null".into()).with_mouth(mouth.clone());
+        sound.play("chirp", false);
+        assert!(!mouth.has_crow());
+        sound.playback_started("greet", false);
+        assert!(!mouth.has_crow(), "boot greeting must only play audio");
+        for tag in ["peck", "coo", "inquire", "wheee"] { sound.playback_started(tag, true); }
+        assert!(!mouth.has_crow());
+        sound.playback_started("greet", true);
+        assert!(mouth.has_crow());
+        mouth.stop();
+        sound.playback_started("chirp", true);
+        assert!(mouth.has_crow());
+        assert_eq!(sound.played(), 7);
+    }
 
     /// The RIFF walk must read back what the `sounds` crate writes — the two halves of the
     /// wheee pipeline meet at this file format.

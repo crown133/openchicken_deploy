@@ -32,13 +32,13 @@
 //!  - `Pair()` on a bond already in flight **never answers.** Not `AlreadyExists` — outstanding,
 //!    until the timeout.
 //!
-//! Those last two compose into the failure this was shipped with: read `Paired` straight after
+//! Those last two compose into the failure this was shipped with: read `Bonded` straight after
 //! `Connect()`, see `false` about a bond in flight, call `Pair()`, wait 30 seconds for a reply that
 //! is never coming, and return a timeout about a pad that is by then paired — having never reached
 //! `set_trusted`. It presented as "the first pair times out, the second works instantly", the second
 //! being fast because the bond was already there.
 //!
-//! So `Paired` turning true is the ground truth for "this worked". `Connect()` gets
+//! So `Bonded` turning true is the ground truth for "this worked". `Connect()` gets
 //! [`BOND_SETTLE`] to produce it on its own, and the `Pair()` that follows is raced against the same
 //! property rather than believed.
 //!
@@ -219,7 +219,7 @@ const BOND_TIMEOUT: Duration = Duration::from_secs(30);
 /// short is a `Pair()` call on a bond in flight, which never answers.
 const BOND_SETTLE: Duration = Duration::from_secs(5);
 
-/// How often to re-read `Paired` while waiting for a bond.
+/// How often to re-read `Bonded` while waiting for a bond.
 const BOND_POLL: Duration = Duration::from_millis(200);
 
 /// How long to keep sweeping after the first classified, unbonded pad turns up, for the rest of it.
@@ -250,12 +250,21 @@ trait Adapter {
     fn powered(&self) -> zbus::Result<bool>;
     #[zbus(property)]
     fn set_powered(&self, on: bool) -> zbus::Result<()>;
+    #[zbus(property)]
+    fn pairable(&self) -> zbus::Result<bool>;
+    #[zbus(property)]
+    fn set_pairable(&self, on: bool) -> zbus::Result<()>;
+    #[zbus(property)]
+    fn pairable_timeout(&self) -> zbus::Result<u32>;
+    #[zbus(property)]
+    fn set_pairable_timeout(&self, seconds: u32) -> zbus::Result<()>;
 }
 
 #[zbus::proxy(interface = "org.bluez.Device1", default_service = "org.bluez")]
 trait Device {
     fn connect(&self) -> zbus::Result<()>;
     fn pair(&self) -> zbus::Result<()>;
+    fn cancel_pairing(&self) -> zbus::Result<()>;
 
     #[zbus(property)]
     fn set_trusted(&self, on: bool) -> zbus::Result<()>;
@@ -406,6 +415,7 @@ struct Snapshot {
     icon: Option<String>,
     class: Option<u32>,
     appearance: Option<u16>,
+    classic_hid: bool,
     paired: bool,
     trusted: bool,
     connected: bool,
@@ -432,7 +442,9 @@ impl Snapshot {
             icon: text("Icon"),
             class: get("Class").and_then(|v| u32::try_from(v).ok()),
             appearance: get("Appearance").and_then(|v| u16::try_from(v).ok()),
-            paired: flag("Paired"),
+            classic_hid: get("UUIDs").and_then(|v| Vec::<String>::try_from(v).ok())
+                .is_some_and(|ids| ids.iter().any(|id| id.eq_ignore_ascii_case("00001124-0000-1000-8000-00805f9b34fb"))),
+            paired: flag("Bonded"),
             trusted: flag("Trusted"),
             connected: flag("Connected"),
         })
@@ -445,7 +457,7 @@ impl Snapshot {
     /// about the device. `AddressType` does not separate the two — an Xbox pad's is `public` too.
     /// The order `bond` tries depends on this, and the module docs say why.
     fn is_classic(&self) -> bool {
-        self.class.is_some()
+        self.class.is_some() || self.classic_hid
     }
 
     fn evidence(&self) -> Option<Evidence> {
@@ -469,6 +481,7 @@ impl Snapshot {
 
     fn as_pad(&self) -> proto::Pad {
         proto::Pad {
+            input_ready: input_ready(std::path::Path::new("/sys/class/input"), &self.mac),
             mac: self.mac.clone(),
             name: self.name.clone(),
             paired: self.paired,
@@ -482,6 +495,36 @@ impl Snapshot {
 struct Found {
     matches: Vec<Snapshot>,
     seen: Vec<Snapshot>,
+}
+
+fn input_ready(root: &std::path::Path, mac: &str) -> Option<bool> {
+    let entries = std::fs::read_dir(root).ok()?;
+    Some(entries.filter_map(Result::ok).any(|entry| {
+        entry.file_name().to_string_lossy().starts_with("event")
+            && std::fs::read_to_string(entry.path().join("device/uniq"))
+                .is_ok_and(|id| id.trim().eq_ignore_ascii_case(mac))
+    }))
+}
+
+// sdptool queries the remote SDP server directly. Its result need not populate
+// bluetoothd's Device1.UUIDs, even when it creates the Device1 object.
+fn sdp_has_classic_hid(output: &str) -> bool {
+    let mut in_classes = false;
+    for line in output.lines() {
+        if line == "Service Class ID List:" {
+            in_classes = true;
+        } else if !line.starts_with(' ') {
+            in_classes = false;
+        } else if in_classes && line.trim() == "\"Human Interface Device\" (0x1124)" {
+            return true;
+        }
+    }
+    false
+}
+
+fn valid_mac(mac: &str) -> bool {
+    mac.len() == 17 && mac.split(':').count() == 6
+        && mac.split(':').all(|part| part.len() == 2 && part.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// Pads, through bluetoothd.
@@ -627,12 +670,12 @@ impl BlueZ {
         }
     }
 
-    /// Watch `Paired` until it turns true, or `within` elapses.
+    /// Watch `Bonded` until it turns true, or `within` elapses.
     ///
     /// The property, not a method's return value, because bonding is asynchronous: `Connect()` comes
     /// back before the bond it triggered has completed, and `Pair()` on a bond already in flight
-    /// simply never answers. `Paired` is the one thing that says whether this worked.
-    async fn wait_until_paired(&self, mac: &str, within: Duration) -> bool {
+    /// simply never answers. `Bonded` is the one thing that says whether this worked.
+    async fn wait_until_bonded(&self, mac: &str, within: Duration) -> bool {
         let deadline = tokio::time::Instant::now() + within;
         loop {
             let state = self
@@ -659,7 +702,7 @@ impl BlueZ {
     }
 
     /// Connect, pair, trust — in that order, for the reasons in this module's docs.
-    async fn bond(&self, device: &Snapshot) -> Result<(), (proto::PadPairFailure, String)> {
+    async fn bond(&self, device: &Snapshot, compatibility: bool) -> Result<(), (proto::PadPairFailure, String)> {
         let proxy = DeviceProxy::builder(&self.bus)
             .path(device.path.as_ref())
             .map_err(|e| (proto::PadPairFailure::Other, e.to_string()))?
@@ -681,7 +724,7 @@ impl BlueZ {
             // works, so it is the one this takes.
             //
             // `Pair()` on BR/EDR is synchronous and answers when the bond is done — but it is still
-            // raced against `Paired`, as below, because that property is the ground truth and the
+            // raced against `Bonded`, as below, because that property is the ground truth and the
             // reply is only one way to learn it.
             let paired = tokio::select! {
                 outcome = tokio::time::timeout(BOND_TIMEOUT, proxy.pair()) => match outcome {
@@ -690,13 +733,18 @@ impl BlueZ {
                     Ok(Err(e)) => return Err((proto::PadPairFailure::Rejected, e.to_string())),
                     Err(_) => false,
                 },
-                bonded = self.wait_until_paired(&device.mac, BOND_TIMEOUT) => bonded,
+                bonded = self.wait_until_bonded(&device.mac, BOND_TIMEOUT) => bonded,
             };
-            if !paired {
+            if !paired || !self.wait_until_bonded(&device.mac, BOND_SETTLE).await {
                 return Err((
                     proto::PadPairFailure::Timeout,
                     "the pad did not finish pairing".to_owned(),
                 ));
+            }
+
+            if compatibility {
+                proxy.set_trusted(true).await
+                    .map_err(|e| (proto::PadPairFailure::Other, e.to_string()))?;
             }
 
             // Now connect, which is what brings up the HID channel and hands the pad to the kernel
@@ -737,7 +785,7 @@ impl BlueZ {
 
             // Did that bond it on its own? It usually does — a HID profile requires an encrypted
             // link, so connecting triggers bonding — but **it finishes a moment after `Connect()`
-            // returns**, not before. Reading `Paired` immediately therefore says `false` about a
+            // returns**, not before. Reading `Bonded` immediately therefore says `false` about a
             // bond that is already in flight, and the `Pair()` that follows never answers: BlueZ
             // leaves it outstanding rather than reporting `AlreadyExists`.
             //
@@ -754,9 +802,9 @@ impl BlueZ {
             } else {
                 Duration::ZERO
             };
-            if !self.wait_until_paired(&device.mac, settle).await {
+            if !self.wait_until_bonded(&device.mac, settle).await {
                 // Genuinely not bonding on its own, so ask. **Raced against the state**, not
-                // trusted to answer: `Paired` turning true is the ground truth for "this worked",
+                // trusted to answer: `Bonded` turning true is the ground truth for "this worked",
                 // and `Pair()`'s reply is only one of the two ways to learn it.
                 let paired = tokio::select! {
                     outcome = tokio::time::timeout(BOND_TIMEOUT, proxy.pair()) => match outcome {
@@ -766,9 +814,9 @@ impl BlueZ {
                         Ok(Err(e)) => return Err((proto::PadPairFailure::Rejected, e.to_string())),
                         Err(_) => false,
                     },
-                    bonded = self.wait_until_paired(&device.mac, BOND_TIMEOUT) => bonded,
+                    bonded = self.wait_until_bonded(&device.mac, BOND_TIMEOUT) => bonded,
                 };
-                if !paired {
+                if !paired || !self.wait_until_bonded(&device.mac, BOND_SETTLE).await {
                     return Err((
                         proto::PadPairFailure::Timeout,
                         "the pad did not finish pairing".to_owned(),
@@ -795,63 +843,8 @@ impl BlueZ {
     }
 }
 
-/// Collapse a pad that presents as two devices into the one worth bonding.
-///
-/// Candidates that share their unit octets — [`same_pad`] — are one pad seen over two transports,
-/// and the classic face is the one to keep: it is the one that carries HID to the kernel and the one
-/// `bond` knows the order for. Among faces of the same kind the lowest address wins, for the same
-/// determinism the caller applies to bonded pads. Candidates that share nothing pass through, so a
-/// genuine second pad in pairing mode is still refused as ambiguous.
-fn one_face_per_pad(fresh: Vec<&Snapshot>) -> Vec<&Snapshot> {
-    let mut kept: Vec<&Snapshot> = Vec::new();
-    for candidate in fresh {
-        match kept.iter_mut().find(|k| same_pad(&k.mac, &candidate.mac)) {
-            Some(face) => {
-                let better = match (candidate.is_classic(), face.is_classic()) {
-                    (true, false) => true,
-                    (false, true) => false,
-                    _ => candidate.mac < face.mac,
-                };
-                if better {
-                    tracing::info!(
-                        kept = %candidate.mac,
-                        dropped = %face.mac,
-                        "one pad, two faces: keeping the classic one"
-                    );
-                    *face = candidate;
-                }
-            }
-            None => kept.push(candidate),
-        }
-    }
-    kept
-}
-
-/// Did BlueZ refuse this because the bond already exists?
-fn is_already_paired(error: &zbus::Error) -> bool {
-    matches!(error, zbus::Error::MethodError(name, _, _)
-        if name.as_str() == "org.bluez.Error.AlreadyExists")
-}
-
-#[async_trait]
-impl Pads for BlueZ {
-    async fn status(&self) -> PadResult<Vec<proto::Pad>> {
-        let mut pads: Vec<proto::Pad> = self
-            .devices()
-            .await?
-            .into_iter()
-            // Bonded pads only. Everything else BlueZ has ever seen in a scan is noise here: the
-            // question this answers is "what can drive this robot", not "what is in range".
-            .filter(|device| device.paired && device.is_gamepad())
-            .map(|device| device.as_pad())
-            .collect();
-        // Connected first, then by name, so the pad someone is holding is the first line.
-        pads.sort_by(|a, b| b.connected.cmp(&a.connected).then(a.name.cmp(&b.name)));
-        Ok(pads)
-    }
-
-    async fn pair(&self, mac: Option<&str>, timeout: Duration) -> PadResult<proto::PadPairResult> {
-        let _one_at_a_time = self.pairing.lock().await;
+impl BlueZ {
+    async fn pair_inner(&self, mac: Option<&str>, timeout: Duration, resolved: Option<Snapshot>) -> PadResult<proto::PadPairResult> {
 
         let Some(adapter) = self.adapter().await? else {
             return Ok(proto::PadPairResult::Failed {
@@ -875,21 +868,21 @@ impl Pads for BlueZ {
         // Discovery has to be running for a first-time bond to resolve an address. A failure here
         // is worth reporting rather than working around: without it the search below can only ever
         // find devices already in BlueZ's cache.
-        adapter
-            .start_discovery()
-            .await
-            .map_err(|e| format!("cannot start Bluetooth discovery: {e}"))?;
-        tracing::info!(?timeout, "looking for a gamepad in pairing mode");
+        let compatibility = resolved.is_some();
+        let found = if let Some(device) = resolved {
+            // SDP already established the target; do not restart inquiry over its live link.
+            Found { matches: vec![device], seen: Vec::new() }
+        } else {
+            adapter.start_discovery().await
+                .map_err(|e| format!("cannot start Bluetooth discovery: {e}"))?;
+            tracing::info!(?timeout, "looking for a gamepad in pairing mode");
+            let found = self.find(mac, timeout).await;
+            if let Err(e) = adapter.stop_discovery().await {
+                tracing::warn!(error = %e, "could not stop discovery");
+            }
+            found?
+        };
 
-        let found = self.find(mac, timeout).await;
-
-        // Stop discovery before connecting, always — including on the error path, so a failed
-        // search does not leave the adapter scanning.
-        if let Err(e) = adapter.stop_discovery().await {
-            tracing::warn!(error = %e, "could not stop discovery");
-        }
-
-        let found = found?;
         let device = match found.matches.as_slice() {
             [] => {
                 // Name what the radio *did* see, unpaired devices first. Without this the answer is
@@ -1010,7 +1003,13 @@ impl Pads for BlueZ {
             );
         }
 
-        let outcome = self.bond(&device).await;
+        let outcome = self.bond(&device, compatibility).await;
+        if outcome.is_err() {
+            if let Ok(proxy) = DeviceProxy::builder(&self.bus).path(device.path.as_ref())
+                .expect("validated device object path").build().await {
+                let _ = proxy.cancel_pairing().await;
+            }
+        }
 
         if registered.is_ok()
             && let Err(e) = manager.unregister_agent(&agent_path).await
@@ -1034,6 +1033,12 @@ impl Pads for BlueZ {
             });
         }
 
+        let deadline = tokio::time::Instant::now() + BOND_SETTLE;
+        while tokio::time::Instant::now() < deadline
+            && input_ready(std::path::Path::new("/sys/class/input"), &device.mac) == Some(false) {
+            tokio::time::sleep(BOND_POLL).await;
+        }
+
         // Re-read rather than assume: what BlueZ ended up with is what the caller should be told,
         // including a pad that bonded but has not connected yet.
         let pad = self
@@ -1041,14 +1046,143 @@ impl Pads for BlueZ {
             .await?
             .into_iter()
             .find(|d| d.mac.eq_ignore_ascii_case(&device.mac))
+            .filter(|d| d.paired)
             .map(|d| d.as_pad())
-            .unwrap_or_else(|| proto::Pad {
-                paired: true,
-                trusted: true,
-                ..device.as_pad()
-            });
+            .ok_or("device disappeared or persistent bond was lost")?;
         tracing::warn!(mac = %pad.mac, name = %pad.name, "gamepad paired and trusted");
         Ok(proto::PadPairResult::Paired { pad })
+    }
+
+}
+
+/// Collapse a pad that presents as two devices into the one worth bonding.
+///
+/// Candidates that share their unit octets — [`same_pad`] — are one pad seen over two transports,
+/// and the classic face is the one to keep: it is the one that carries HID to the kernel and the one
+/// `bond` knows the order for. Among faces of the same kind the lowest address wins, for the same
+/// determinism the caller applies to bonded pads. Candidates that share nothing pass through, so a
+/// genuine second pad in pairing mode is still refused as ambiguous.
+fn one_face_per_pad(fresh: Vec<&Snapshot>) -> Vec<&Snapshot> {
+    let mut kept: Vec<&Snapshot> = Vec::new();
+    for candidate in fresh {
+        match kept.iter_mut().find(|k| same_pad(&k.mac, &candidate.mac)) {
+            Some(face) => {
+                let better = match (candidate.is_classic(), face.is_classic()) {
+                    (true, false) => true,
+                    (false, true) => false,
+                    _ => candidate.mac < face.mac,
+                };
+                if better {
+                    tracing::info!(
+                        kept = %candidate.mac,
+                        dropped = %face.mac,
+                        "one pad, two faces: keeping the classic one"
+                    );
+                    *face = candidate;
+                }
+            }
+            None => kept.push(candidate),
+        }
+    }
+    kept
+}
+
+/// Did BlueZ refuse this because the bond already exists?
+fn is_already_paired(error: &zbus::Error) -> bool {
+    matches!(error, zbus::Error::MethodError(name, _, _)
+        if name.as_str() == "org.bluez.Error.AlreadyExists")
+}
+
+#[async_trait]
+impl Pads for BlueZ {
+    async fn status(&self) -> PadResult<Vec<proto::Pad>> {
+        let mut pads: Vec<proto::Pad> = self
+            .devices()
+            .await?
+            .into_iter()
+            // Bonded pads only. Everything else BlueZ has ever seen in a scan is noise here: the
+            // question this answers is "what can drive this robot", not "what is in range".
+            .filter(|device| device.paired && device.is_gamepad())
+            .map(|device| device.as_pad())
+            .collect();
+        // Connected first, then by name, so the pad someone is holding is the first line.
+        pads.sort_by(|a, b| b.connected.cmp(&a.connected).then(a.name.cmp(&b.name)));
+        Ok(pads)
+    }
+
+    async fn pair(&self, mac: Option<&str>, timeout: Duration) -> PadResult<proto::PadPairResult> {
+        let _one_at_a_time = self.pairing.lock().await;
+        self.pair_inner(mac, timeout, None).await
+    }
+
+    async fn pair_betop(&self, mac: &str, timeout: Duration) -> PadResult<proto::PadPairResult> {
+        if !valid_mac(mac) { return Err("BETOP pairing requires a valid MAC address".into()); }
+        let _one_at_a_time = self.pairing.lock().await;
+        if let Some(device) = self.devices().await?.into_iter().find(|d| d.mac.eq_ignore_ascii_case(mac) && d.paired) {
+            // Never replace an existing bond just to reconnect this controller.
+            let proxy = DeviceProxy::builder(&self.bus).path(device.path.as_ref())
+                .map_err(|e| e.to_string())?.build().await.map_err(|e| e.to_string())?;
+            proxy.set_trusted(true).await.map_err(|e| e.to_string())?;
+            if !device.connected {
+                let _ = tokio::time::timeout(BOND_TIMEOUT, proxy.connect()).await;
+            }
+            let pad = self.devices().await?.into_iter().find(|d| d.mac.eq_ignore_ascii_case(mac) && d.paired)
+                .ok_or("existing bond disappeared")?.as_pad();
+            return Ok(proto::PadPairResult::Paired { pad });
+        }
+        let adapter = self.adapter().await?.ok_or("no Bluetooth adapter")?;
+        // Search normally first; a known target usually appears immediately.
+        adapter.start_discovery().await.map_err(|e| e.to_string())?;
+        let found = self.find(Some(mac), timeout.min(Duration::from_secs(5))).await;
+        let stopped = adapter.stop_discovery().await.map_err(|e| e.to_string());
+        let found = found?;
+        stopped?;
+        let previous = adapter.pairable().await.map_err(|e| e.to_string())?;
+        let previous_timeout = adapter.pairable_timeout().await.map_err(|e| e.to_string())?;
+        if !previous {
+            // Also bound the window if the daemon dies before its normal cleanup.
+            adapter.set_pairable_timeout(120).await.map_err(|e| e.to_string())?;
+            if let Err(error) = adapter.set_pairable(true).await {
+                let _ = adapter.set_pairable_timeout(previous_timeout).await;
+                return Err(error.to_string());
+            }
+        }
+        let outcome = async {
+            let mut sdp_hid = false;
+            if !found.matches.iter().any(|d| d.classic_hid) {
+                tracing::info!(mac, "BETOP: directed SDP discovery");
+                let output = tokio::time::timeout(Duration::from_secs(12),
+                    tokio::process::Command::new("/usr/bin/sdptool")
+                        .args(["browse", mac]).env("LC_ALL", "C").kill_on_drop(true).output())
+                    .await.map_err(|_| "directed SDP timed out; put the pad in pairing mode")?
+                    .map_err(|e| format!("cannot run sdptool: {e}"))?;
+                if !output.status.success() { return Err("directed SDP failed; check Xbox pairing mode".into()); }
+                sdp_hid = sdp_has_classic_hid(&String::from_utf8_lossy(&output.stdout));
+                tracing::info!(mac, sdp_hid, "BETOP: remote SDP service check");
+            }
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            let mut device = loop {
+                if let Some(device) = self.devices().await?.into_iter()
+                    .find(|d| d.mac.eq_ignore_ascii_case(mac)) {
+                    break device;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Err("target absent after SDP; check Xbox pairing mode".into());
+                }
+                tokio::time::sleep(BOND_POLL).await;
+            };
+            device.classic_hid |= sdp_hid;
+            if !device.classic_hid { return Err("classic HID not confirmed by BlueZ or directed SDP; check Xbox pairing mode or use ordinary pairing for BLE".into()); }
+            self.pair_inner(Some(mac), Duration::ZERO, Some(device)).await
+        }.await;
+        // Restore only our change. Do not overwrite a service that has already closed the window.
+        if !previous && adapter.pairable_timeout().await.map_err(|e| e.to_string())? == 120 {
+            // A different timeout means another settings owner has taken over the window.
+            adapter.set_pairable(false).await.map_err(|e| format!("cannot restore Pairable: {e}"))?;
+            adapter.set_pairable_timeout(previous_timeout).await
+                .map_err(|e| format!("cannot restore PairableTimeout: {e}"))?;
+        }
+        outcome
     }
 
     async fn forget(&self, mac: &str) -> PadResult<proto::PadForgetResult> {
@@ -1080,6 +1214,52 @@ impl Pads for BlueZ {
 mod tests {
     use super::*;
 
+    #[test]
+    fn directed_sdp_confirms_hid_without_bluez_uuid_cache() {
+        let output = include_str!("../tests/fixtures/betop-xbox-sdp.txt");
+        let mut device = face("12:2D:06:01:40:3D", "Xbox Wireless Controller", None);
+        assert!(!device.classic_hid);
+        device.classic_hid |= sdp_has_classic_hid(output);
+        assert!(device.is_classic());
+        assert!(!sdp_has_classic_hid("Service Name: Human Interface Device (0x1124)\n"));
+        assert!(!sdp_has_classic_hid("Service Class ID List:\n  \"Audio Sink\" (0x110b)\n"));
+        assert!(!sdp_has_classic_hid("Profile Descriptor List:\n  \"Human Interface Device\" (0x1124)\n"));
+        assert!(!sdp_has_classic_hid("Browsing ...\nHost is down\n"));
+    }
+
+    #[test]
+    fn transient_pairing_is_not_a_persistent_bond() {
+        let path = OwnedObjectPath::try_from("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF").unwrap();
+        let mut props = HashMap::new();
+        props.insert("Address".into(), OwnedValue::from(zbus::zvariant::Str::from("AA:BB:CC:DD:EE:FF")));
+        props.insert("Paired".into(), OwnedValue::from(true));
+        props.insert("Bonded".into(), OwnedValue::from(false));
+        assert!(!Snapshot::read(&path, &props).unwrap().paired);
+        props.insert("Bonded".into(), OwnedValue::from(true));
+        assert!(Snapshot::read(&path, &props).unwrap().paired);
+    }
+
+    #[test]
+    fn betop_hid_is_classic_without_changing_ble_transport() {
+        let mut device = face("AA:BB:CC:DD:EE:FF", "Xbox Wireless Controller", None);
+        assert!(!device.is_classic());
+        device.classic_hid = true;
+        assert!(device.is_classic());
+        assert!(valid_mac("12:2d:06:01:40:3d"));
+        assert!(!valid_mac("--help"));
+        assert!(!valid_mac("12:2D:06:01:40:GG"));
+    }
+
+    #[test]
+    fn input_readiness_belongs_to_the_target_not_another_pad() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("event4/device");
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("uniq"), "aa:bb:cc:dd:ee:ff\n").unwrap();
+        assert_eq!(input_ready(root.path(), "AA:BB:CC:DD:EE:FF"), Some(true));
+        assert_eq!(input_ready(root.path(), "11:22:33:44:55:66"), Some(false));
+    }
+
     fn face(mac: &str, name: &str, class: Option<u32>) -> Snapshot {
         Snapshot {
             path: OwnedObjectPath::try_from(format!(
@@ -1092,6 +1272,7 @@ mod tests {
             icon: None,
             class,
             appearance: None,
+            classic_hid: false,
             paired: false,
             trusted: false,
             connected: false,

@@ -545,6 +545,7 @@ pub const REGISTRY: &[Entry] = &[
         Kind::Bool,
         "Read the head IMU at all — default off on zero3 (BMI088, ~4% of a core), on on beta (LSM6DSV16X, fused on the chip)",
     ),
+    entry("mouth.backend", Kind::Choice(&["dxl", "pwm"]), "Mouth actuator backend; requires restart"),
     // ── [audio] ──────────────────────────────────────────────────────────────
     feature(
         "audio.enabled",
@@ -621,6 +622,7 @@ pub const REGISTRY: &[Entry] = &[
     feature("pad.lb_left", Kind::Text, "Skill on LB+D-pad left; press once"),
     feature("pad.lb_right", Kind::Text, "Skill on LB+D-pad right; press once"),
     feature("pad.lb_up", Kind::Text, "Skill on LB+D-pad up; press once"),
+    feature("pad.lb_y", Kind::Text, "Skill on LB+Y; press once; empty disables"),
     // ── [pad_imu_head_control] ───────────────────────────────────────────────
     //
     // Controller-IMU head control. Read by `padd`, like `[pad]`. Not `[head_imu]`, which is
@@ -1303,6 +1305,7 @@ mod tests {
                 "pad.lb_left",
                 "pad.lb_right",
                 "pad.lb_up",
+                "pad.lb_y",
                 "pad_imu_head_control.enabled",
             ]
         );

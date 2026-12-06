@@ -96,7 +96,7 @@ impl Config {
         let (b, d) = (&self.bindings, &self.drive);
         tracing::info!(
             lb_a = %b.lb_a, lb_down = %b.lb_down, lb_left = %b.lb_left,
-            lb_right = %b.lb_right, lb_up = %b.lb_up,
+            lb_right = %b.lb_right, lb_up = %b.lb_up, lb_y = %b.lb_y,
             pad_imu_head_control = self.imu_head.enabled, pad_imu_head_gain = self.imu_head.gain,
             vx = ?(d.vx_min, d.vx_max), vy = ?(d.vy_min, d.vy_max),
             vyaw = ?(d.vyaw_min, d.vyaw_max),
